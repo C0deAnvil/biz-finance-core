@@ -4,6 +4,7 @@ from decimal import Decimal
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
+from pydantic import BaseModel, Field
 
 from database import get_db
 from dependencies import get_current_user, require_roles
@@ -360,9 +361,67 @@ def get_inventory_sales_order_detail(
         raise HTTPException(status_code=404, detail="客户订单不存在")
     process_status = sync_sales_order_process_status(db, order)
     detail = _serialize_inventory_order_detail(order, process_status)
+    detail["inventory_hold_released"] = bool((order.ext_json or {}).get("inventory_hold_released"))
+    detail["inventory_hold_release_reason"] = (order.ext_json or {}).get("inventory_hold_release_reason")
+    from services.sales_batches import choices, allocations
+    warehouse_id = db.scalar(select(InventoryDispatchQueue.warehouse_id).where(InventoryDispatchQueue.sales_order_id == order.id).limit(1)) or _finished_warehouse_id(db)
+    for item in detail["items"]:
+        item["batch_choices"] = choices(db, warehouse_id, item["product_id"])
+        item["batch_allocations"] = [dict(batch_no=r.batch_no, quantity=r.quantity-r.shipped_quantity)
+                                     for r in allocations(db, item["id"], warehouse_id) if r.quantity > r.shipped_quantity]
+    from models import ProductionSupplyAllocation
+    for item in detail["items"]:
+        supply = db.execute(select(ProductionSupplyAllocation, ProductionTask).join(
+            ProductionTask, ProductionTask.id == ProductionSupplyAllocation.task_id).join(
+            FulfillmentDemand, FulfillmentDemand.id == ProductionSupplyAllocation.demand_id).where(
+            FulfillmentDemand.sales_order_item_id == item["id"], FulfillmentDemand.status != "cancelled")).all()
+        item["production_coverage"] = sum((max(a.quantity-a.received_quantity, Decimal(0)) for a,t in supply if t.status in {"factory_open", "factory_review"}), Decimal(0))
     detail["finance_edit_snapshot"] = _finance_edit_snapshot(db, order)
     detail["finance_edit_confirm_state"] = _finance_edit_confirm_state(db, order.id, current_user)
     return api_response(data=detail)
+
+
+class PlacementReleaseRequest(BaseModel):
+    release_stock: bool = False
+    reason: str = Field("", max_length=500)
+
+
+@router.post("/queues/{queue_id}/release-placement")
+def release_placement(
+    queue_id: int,
+    current_user: User = Depends(require_roles("inventory")),
+    db: Session = Depends(get_db),
+    payload: PlacementReleaseRequest | None = None,
+):
+    queue = db.scalar(select(InventoryDispatchQueue).where(
+        InventoryDispatchQueue.id == queue_id).with_for_update())
+    if queue is None:
+        raise HTTPException(404, "置货队列不存在")
+    warehouse_id = queue.warehouse_id or _finished_warehouse_id(db)
+    if not warehouse_in_scope(db, current_user, warehouse_id):
+        raise HTTPException(403, "无权操作该仓库")
+    order = db.scalar(select(SalesOrder).where(SalesOrder.id == queue.sales_order_id))
+    if order.status not in {"pending_shipment", "confirmed", "pending_placement"}:
+        raise HTTPException(409, "当前订单状态不允许撤回置货")
+    from services.sales_batches import release
+    for item in order.items:
+        _lock_product_inventories(db, item.product_id, warehouse_id)
+    if payload and payload.release_stock:
+        if not payload.reason.strip():
+            raise HTTPException(409, "释放占货请填写业务原因")
+        from services.sales_service._common import release_order_reservation
+        release_order_reservation(db, order=order)
+        order.ext_json = {**(order.ext_json or {}), "inventory_hold_released": True,
+                          "inventory_hold_release_reason": payload.reason.strip()}
+    else:
+        release(db, order)
+    queue.placement_status = "pending"
+    queue.shipment_status = "waiting_approval"
+    write_operation_log(db, user_id=current_user.id, module="inventory", action="release_batch_placement",
+                        content=f"撤回未发货批次置货 {order.order_no}",
+                        after_data=payload.model_dump() if payload else {"release_stock": False})
+    db.commit()
+    return api_response(msg="已释放未发货批次，请重新置货")
 
 
 @router.post("/queues/{queue_id}/placement")
@@ -372,7 +431,7 @@ def mark_placement(
     current_user: User = Depends(require_roles("inventory")),
     db: Session = Depends(get_db),
 ):
-    queue = db.execute(select(InventoryDispatchQueue).where(InventoryDispatchQueue.id == queue_id)).scalar_one_or_none()
+    queue = db.execute(select(InventoryDispatchQueue).where(InventoryDispatchQueue.id == queue_id).with_for_update()).scalar_one_or_none()
     if queue is None:
         raise HTTPException(status_code=404, detail="置货队列不存在")
     warehouse_id = queue.warehouse_id or _finished_warehouse_id(db)
@@ -390,6 +449,9 @@ def mark_placement(
     if order is None:
         raise HTTPException(status_code=404, detail="置货对应的客户订单不存在")
 
+    operation_key = payload.idempotency_key
+    if operation_key and operation_key in (order.ext_json or {}).get("placement_operations", []):
+        return api_response(msg="本次置货已处理，请刷新查看批次")
     # 1. 定金校验:先付定金后付尾款且定金未足额 -> 禁止置货
     blocked_reason = _placement_blocked_reason(db, order, "green")
     if blocked_reason:
@@ -399,6 +461,7 @@ def mark_placement(
     item_map = {item.id: item for item in order.items}
     shortage_rows = []
     placed_any = False
+    from services.sales_batches import place as reserve_batches
     for p in payload.items:
         item = item_map.get(p.sales_order_item_id)
         if item is None:
@@ -411,10 +474,7 @@ def mark_placement(
         if place_qty <= 0:
             continue
         if place_qty > remaining_quantity:
-            return api_response(
-                code=409,
-                msg=f"商品 {_order_item_name(item)} 置货数量超过待置货量(剩余 {float(remaining_quantity)})",
-            )
+            raise HTTPException(409, f"商品 {_order_item_name(item)} 本次置货超过剩余待置货量 {remaining_quantity}")
         inventories = _lock_product_inventories(db, item.product_id, warehouse_id)
         # 财务审批时已为本明细占用了库存(item.reserved_quantity),置货不再重复占用,
         # 否则同一订单会被占两次(库存 200/订单 100 → 置货后占用 200)。
@@ -439,7 +499,11 @@ def mark_placement(
             continue
         packaging = get_inventory_packaging_config(db, item.packaging_config)
         if packaging is not None and packaging.is_virtual:
+            reserve_batches(db, item, warehouse_id, place_qty, p.batches)
             item.placed_quantity = placed_after
+            if extra_needed > 0:
+                _reserve_from_rows(inventories, extra_needed)
+                item.reserved_quantity = already_reserved + extra_needed
             placed_any = True
             continue
         packaging_inventories = _lock_packaging_inventories(db, packaging.id, warehouse_id) if packaging else []
@@ -463,6 +527,7 @@ def mark_placement(
                 }
             )
             continue
+        reserve_batches(db, item, warehouse_id, place_qty, p.batches)
         item.placed_quantity = placed_after
         if extra_needed > 0:
             _reserve_from_rows(inventories, extra_needed)
@@ -472,6 +537,12 @@ def mark_placement(
             item.packaging_reserved_quantity = Decimal(item.packaging_reserved_quantity or 0) + packaging_extra_needed
         placed_any = True
 
+    if placed_any:
+        order.ext_json = {**(order.ext_json or {}), "inventory_hold_released": False}
+    if placed_any and operation_key:
+        meta = dict(order.ext_json or {})
+        meta["placement_operations"] = [*meta.get("placement_operations", []), operation_key]
+        order.ext_json = meta
     if shortage_rows:
         if payload.atomic:
             db.rollback()
@@ -668,7 +739,7 @@ def mark_shipment(
     current_user: User = Depends(require_roles("inventory")),
     db: Session = Depends(get_db),
 ):
-    queue = db.execute(select(InventoryDispatchQueue).where(InventoryDispatchQueue.id == queue_id)).scalar_one_or_none()
+    queue = db.execute(select(InventoryDispatchQueue).where(InventoryDispatchQueue.id == queue_id).with_for_update()).scalar_one_or_none()
     if queue is None:
         raise HTTPException(status_code=404, detail="发货队列不存在")
     warehouse_id = queue.warehouse_id or _finished_warehouse_id(db)
@@ -687,6 +758,9 @@ def mark_shipment(
         )
         .where(SalesOrder.id == queue.sales_order_id)
     ).unique().scalar_one()
+    operation_key = getattr(payload, "idempotency_key", None)
+    if operation_key and operation_key in (order.ext_json or {}).get("shipment_operations", []):
+        return api_response(msg="本次发货已处理，请刷新查看记录")
     if order.status != "pending_shipment":
         raise HTTPException(status_code=409, detail="当前客户订单不处于待发货状态")
     if order.finance_edit_pending:
@@ -770,20 +844,10 @@ def mark_shipment(
         if packaging_ship_quantity > packaging_shippable:
             name = packaging.packaging_name if packaging else "包装"
             raise HTTPException(status_code=409, detail=f"{_order_item_name(order_item)} 所需{name}库存不足")
-        apply_inventory_change(
-            db,
-            warehouse_id=warehouse_id,
-            product_id=order_item.product_id,
-            material_id=None,
-            quantity=-ship_quantity,
-            unit_cost=Decimal(inventory.avg_unit_cost or 0) if inventory else Decimal("0"),
-            batch_no=None,
-            transaction_type="sales_outbound",
-            related_type="sales_order",
-            related_id=order.id,
-            sales_order_item_id=order_item.id,
-            created_by_id=current_user.id,
-        )
+        from services.sales_batches import ship as ship_batches
+        ship_batches(db, order_item, warehouse_id, ship_quantity, current_user.id,
+                     requested=item_payload.get("batches"), batch_no=item_payload.get("batch_no"))
+        order_item.placed_quantity = max(Decimal(order_item.placed_quantity or 0) - ship_quantity, Decimal(0))
         if packaging_ship_quantity > 0 and packaging is not None:
             apply_inventory_change(
                 db,
@@ -821,11 +885,17 @@ def mark_shipment(
     if total_shipped_this_time <= 0:
         raise HTTPException(status_code=409, detail="本次发货数量必须大于 0")
 
+    if operation_key:
+        meta = dict(order.ext_json or {})
+        meta["shipment_operations"] = [*meta.get("shipment_operations", []), operation_key]
+        order.ext_json = meta
     all_shipped = all(Decimal(item.shipped_quantity or 0) >= Decimal(item.quantity or 0) for item in order.items)
     order.status = "shipped" if all_shipped else "pending_shipment"
     sync_sales_order_cost(db, order)
     if all_shipped:
         order.shipped_at = now_local()
+        from services.sales_service._common import release_order_reservation
+        release_order_reservation(db, order=order)
         queue.shipment_status = "completed"
         queue.placement_status = "hidden"
         complete_todos(db, business_type="sales_order", business_id=order.id)

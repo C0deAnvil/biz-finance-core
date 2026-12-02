@@ -707,6 +707,8 @@ def complete_inventory_operation_request(
         task = db.execute(select(ProductionTask).where(ProductionTask.id == request.source_id).with_for_update()).scalar_one_or_none()
         if task is None:
             raise HTTPException(status_code=409, detail="未找到生产任务，不能计算成品入库成本")
+        if (task.ext_json or {}).get("factory_flow"):
+            raise HTTPException(409, "请按成品批次执行正式入库")
         prior_inbound_request_ids = db.execute(select(InventoryOperationRequest.id).where(
             InventoryOperationRequest.source_id == task.id,
             InventoryOperationRequest.source_type.in_(("production_task", "quality_inbound")),
@@ -780,6 +782,10 @@ def complete_inventory_operation_request(
                 line_entry["cost"] += -Decimal(row.total_cost)
                 if row.cost_status == "unpriced" or (row.cost_status == "estimated" and line_entry["status"] != "unpriced"):
                     line_entry["status"] = row.cost_status
+    if request.request_category == "stock_transfer_inbound":
+        for actual, expected in zip(payload.items, request.original_items_json or []):
+            if (actual.batch_no or "") != (expected.get("batch_no") or ""):
+                raise HTTPException(409, "目标仓入库批号必须与源仓实际出库批号一致")
     for index, item in enumerate(payload.items):
         try:
             return_cost = (

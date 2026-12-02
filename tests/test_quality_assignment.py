@@ -89,7 +89,7 @@ def _submit_inspection(client, login, username: str, *, quality_task_id: int):
             "quality_task_id": quality_task_id,
             "sequence_no": 1,
             "result_text": "pytest 检验",
-            "grade": "A",
+            "grade": "优级品",
             "is_passed": True,
             "inspected_quantity": 10,
             "sample_consumption_qty": 0,

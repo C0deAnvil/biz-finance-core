@@ -16,7 +16,9 @@ from models import (
     FulfillmentDemand,
     Inventory,
     InventoryOperationRequest,
+    InventoryDispatchQueue,
     Material,
+    PackagingConfig,
     ProductionPlan,
     ProductionPlanRun,
     ProductionMaterialUsage,
@@ -38,6 +40,7 @@ from schemas.production import (
     MaterialRequestCreate,
     ProductionPlanCreate,
     ProductionPlanUpdate,
+    PlanTaskSettings,
     ProductionCompleteRequest,
     ProductionTaskCancelRequest,
     ProductionTaskCreate,
@@ -619,6 +622,7 @@ def create_task(
     payload: ProductionTaskCreate,
     current_user: User,
     db: Session,
+    *, commit: bool = True,
 ):
     product = db.execute(select(Product).where(Product.id == payload.product_id)).scalar_one_or_none()
     if product is None:
@@ -634,6 +638,7 @@ def create_task(
                 FulfillmentDemand.id == payload.fulfillment_demand_id,
                 FulfillmentDemand.fulfillment_mode == "production",
             )
+            .with_for_update()
         ).unique().scalar_one_or_none()
         if demand is None:
             raise HTTPException(status_code=404, detail="生产补货需求不存在")
@@ -644,8 +649,6 @@ def create_task(
                 status_code=409,
                 detail=f"补货需求 {demand.demand_no} 的产品与当前选择的产品不一致，请关闭窗口后重新转建任务",
             )
-        if Decimal(payload.planned_quantity) > Decimal(demand.shortage_quantity or 0):
-            raise HTTPException(status_code=409, detail="本批生产数量不能超过当前补货需求剩余数量")
 
     source_type = payload.source_type
     sales_order_id = payload.sales_order_id
@@ -671,7 +674,7 @@ def create_task(
             matched_item = next((item for item in order.items if item.product_id == payload.product_id), None)
             if matched_item is None:
                 raise HTTPException(status_code=409, detail="所选产品不在来源客户订单明细中")
-            if Decimal(payload.planned_quantity) > Decimal(matched_item.quantity or 0):
+            if demand is None and Decimal(payload.planned_quantity) > Decimal(matched_item.quantity or 0):
                 raise HTTPException(status_code=409, detail="生产计划数量不能大于客户订单数量")
 
     bom = db.execute(
@@ -699,6 +702,10 @@ def create_task(
         raise HTTPException(status_code=409, detail="领料明细必须与 BOM 原料保持一致")
 
     warehouse_id = get_factory_warehouse(db).id
+    if demand and demand.sales_order_id:
+        target_queue = db.scalar(select(InventoryDispatchQueue).where(InventoryDispatchQueue.sales_order_id == demand.sales_order_id))
+        if target_queue and target_queue.warehouse_id:
+            warehouse_id = target_queue.warehouse_id
     if payload.warehouse_id:
         target_warehouse = db.execute(select(Warehouse).where(Warehouse.id == payload.warehouse_id)).scalar_one_or_none()
         if target_warehouse is None:
@@ -707,6 +714,23 @@ def create_task(
             raise HTTPException(status_code=409, detail="生产目标仓库必须是廊坊工厂仓或成品仓")
         warehouse_id = target_warehouse.id
 
+    worker = db.get(User, payload.worker_id or current_user.id)
+    if not worker or not worker.is_active or worker.role.code not in {"production", "system_admin"}:
+        raise HTTPException(409, "请选择在岗生产人员")
+    packaging_id = payload.packaging_config_id or bom.packaging_config_id
+    packaging = db.get(PackagingConfig, packaging_id) if packaging_id else None
+    if packaging_id and (not packaging or not packaging.is_active):
+        raise HTTPException(409, "包装不存在")
+    snapshot = {
+        "factory_flow": True, "worker_id": worker.id, "worker": worker.full_name,
+        "workshop": payload.workshop, "specification": product.specification,
+        "packaging_id": packaging_id, "packaging": packaging.packaging_name if packaging else "无包装",
+        "unit": product.unit, "bom_version": bom.version_no,
+        "limits": {str(i.material_id): [
+            str((i.min_quantity if i.min_quantity is not None else i.standard_quantity) * payload.planned_quantity),
+            str((i.max_quantity if i.max_quantity is not None else i.standard_quantity) * payload.planned_quantity)
+        ] for i in bom.items}
+    }
     task = ProductionTask(
         task_no=next_business_no(db, "SC"),
         source_type=source_type,
@@ -714,14 +738,14 @@ def create_task(
         product_id=payload.product_id,
         planned_quantity=payload.planned_quantity,
         fluctuation_ratio=payload.fluctuation_ratio,
-        status="pending_material",
+        status="factory_open", ext_json=snapshot,
         warehouse_id=warehouse_id,
         created_by_id=current_user.id,
         # 必须回填来源补货需求:resolve_demand_progress / _batch_demand_progress_map
         # 都靠这个外键 join 才能推导生产型补货需求的实时进度。
         # 改造前该字段从未被赋值,导致生产型需求的进度恒为空。
         fulfillment_demand_id=demand.id if demand is not None else None,
-        notes=payload.notes or (f"来源客户订单：{order.order_no}" if order and source_type == "sales_order" else None),
+        notes=payload.notes,
     )
     db.add(task)
     db.flush()
@@ -738,19 +762,30 @@ def create_task(
                 production_task_id=task.id,
                 material_id=item.material_id,
                 planned_quantity=planned_quantity,
-                requested_quantity=requested_quantity,
+                requested_quantity=0,
                 approved_quantity=0,
                 actual_quantity=0,
                 reason=request_item.reason if request_item else None,
             )
         )
+    db.flush()
+    from services.production_supply import assign, cover_from_existing
+    selected_ids = sorted(set([*payload.demand_ids, *([demand.id] if demand else [])]))
+    for selected_id in selected_ids:
+        selected = db.scalar(select(FulfillmentDemand).where(FulfillmentDemand.id == selected_id).with_for_update())
+        if selected is None:
+            raise HTTPException(404, "补货需求不存在")
+        quantity = min(selected.shortage_quantity, Decimal(task.planned_quantity))
+        from services.production_supply import free_quantity
+        quantity = min(quantity, free_quantity(db, task))
+        if quantity > 0:
+            assign(db, task, selected, quantity)
     if demand is not None:
         # 分批生产的记账:已补货量累加,待补量 = 原始需求量 - 已补货量。
         # 改造前直接原地递减 shortage_quantity,原始需求量被覆盖,
         # "需求 100 已产 10 还差 90"这类进度事后无法还原。
         required_quantity = Decimal(demand.required_quantity or 0) or Decimal(demand.shortage_quantity or 0)
         demand.required_quantity = required_quantity
-        demand.fulfilled_quantity = Decimal(demand.fulfilled_quantity or 0) + Decimal(payload.planned_quantity)
         remaining_quantity = max(required_quantity - Decimal(demand.fulfilled_quantity or 0), Decimal("0"))
         demand.shortage_quantity = remaining_quantity
         demand.processed_by_id = current_user.id
@@ -794,8 +829,13 @@ def create_task(
             created_by_id=current_user.id,
             category="success",
         )
+    from services.production_supply import cover_open_orders
+    cover_open_orders(db, task, current_user)
     try:
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
     except SQLAlchemyError as exc:
         db.rollback()
         logger.exception(
@@ -828,6 +868,8 @@ def submit_material_request(
     ).unique().scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="生产任务不存在")
+    if (task.ext_json or {}).get("factory_flow"):
+        raise HTTPException(409, "请在生产批次作业中办理")
     if task.created_by_id != current_user.id:
         raise HTTPException(status_code=403, detail="仅可为本人生产任务提交领料申请")
     if task.status in {"waiting_quality", "ready_for_inbound", "completed", "cancelled", "scrapped", "partially_scrapped", "reworked"}:
@@ -967,6 +1009,8 @@ def submit_special_requests(
     ).unique().scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="生产任务不存在")
+    if (task.ext_json or {}).get("factory_flow"):
+        raise HTTPException(409, "请在生产批次作业中办理")
     if not payload.actual_usages:
         raise HTTPException(status_code=409, detail="请至少提交一条特殊领用明细")
 
@@ -1062,6 +1106,8 @@ def approve_special_request(
         raise HTTPException(status_code=404, detail="领料申请不存在")
 
     task = usage.production_task
+    if (task.ext_json or {}).get("factory_flow"):
+        raise HTTPException(409, "请在生产批次作业中办理")
     allowed_quantity = _allowed_quantity(task, usage)
     role_code = current_user.role.code if current_user.role else ""
     if role_code == "inventory" and not can_review_factory_material(db, current_user):
@@ -1203,6 +1249,8 @@ def complete_task(
     ).unique().scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="生产任务不存在")
+    if (task.ext_json or {}).get("factory_flow"):
+        raise HTTPException(409, "请在生产批次作业中办理")
     if task.status in {"waiting_quality", "ready_for_inbound", "completed"}:
         raise HTTPException(status_code=409, detail="当前生产任务已完工，不能重复完工")
     if task.status == "pending_special_approval":
@@ -1438,6 +1486,8 @@ def cancel_task(
     ).unique().scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="生产任务不存在")
+    if (task.ext_json or {}).get("factory_flow"):
+        raise HTTPException(409, "请在生产批次作业中办理")
     if current_user.role.code == "production" and task.created_by_id != current_user.id:
         raise HTTPException(status_code=403, detail="仅可取消本人创建的生产任务")
     if task.status in {"waiting_quality", "completed", "scrapped", "partially_scrapped", "reworked"}:
@@ -1513,10 +1563,12 @@ def create_plan(payload: ProductionPlanCreate, current_user: User, db: Session):
     if payload.plan_mode == "routine":
         if payload.sales_order_id:
             raise HTTPException(status_code=409, detail="日常生产计划不能关联客户订单")
-        if not payload.routine_weekdays or any(day < 0 or day > 6 for day in payload.routine_weekdays):
-            raise HTTPException(status_code=409, detail="请至少选择一个日常生产日期")
+        if any(day < 0 or day > 6 for day in payload.routine_weekdays):
+            raise HTTPException(status_code=409, detail="生产频率日期无效")
+    if payload.plan_mode == "routine" and payload.routine_weekdays and (not payload.planned_quantity or not payload.assigned_user_id or not (payload.line_name or "").strip()):
+        raise HTTPException(409, "重复计划须先确定期望产量、执行工人和车间")
     detail_json = dict(payload.detail_json or {})
-    detail_json.update({"plan_mode": payload.plan_mode, "routine_weekdays": sorted(set(payload.routine_weekdays or []))})
+    detail_json.update({"factory_schedule": True, "plan_mode": payload.plan_mode, "routine_weekdays": sorted(set(payload.routine_weekdays or []))})
     plan = ProductionPlan(
         plan_no=next_business_no(db, "PP"),
         plan_name=payload.plan_name,
@@ -1526,7 +1578,7 @@ def create_plan(payload: ProductionPlanCreate, current_user: User, db: Session):
         product_id=payload.product_id,
         sales_order_id=payload.sales_order_id,
         assigned_user_id=payload.assigned_user_id,
-        planned_quantity=Decimal("0") if payload.plan_mode == "routine" else payload.planned_quantity,
+        planned_quantity=payload.planned_quantity,
         scheduled_start_at=scheduled_start_at,
         scheduled_end_at=scheduled_end_at,
         priority=payload.priority,
@@ -1573,10 +1625,12 @@ def update_plan(plan_id: int, payload: ProductionPlanUpdate, current_user: User,
     if payload.plan_mode == "routine":
         if payload.sales_order_id:
             raise HTTPException(status_code=409, detail="日常生产计划不能关联客户订单")
-        if not payload.routine_weekdays or any(day < 0 or day > 6 for day in payload.routine_weekdays):
-            raise HTTPException(status_code=409, detail="请至少选择一个日常生产日期")
+        if any(day < 0 or day > 6 for day in payload.routine_weekdays):
+            raise HTTPException(status_code=409, detail="生产频率日期无效")
+    if payload.plan_mode == "routine" and payload.routine_weekdays and (not payload.planned_quantity or not payload.assigned_user_id or not (payload.line_name or "").strip()):
+        raise HTTPException(409, "重复计划须先确定期望产量、执行工人和车间")
     detail_json = dict(payload.detail_json or {})
-    detail_json.update({"plan_mode": payload.plan_mode, "routine_weekdays": sorted(set(payload.routine_weekdays or []))})
+    detail_json.update({"factory_schedule": True, "plan_mode": payload.plan_mode, "routine_weekdays": sorted(set(payload.routine_weekdays or []))})
     plan.plan_name = payload.plan_name
     plan.period_type = payload.period_type
     plan.period_start = period_start
@@ -1584,7 +1638,7 @@ def update_plan(plan_id: int, payload: ProductionPlanUpdate, current_user: User,
     plan.product_id = payload.product_id
     plan.sales_order_id = payload.sales_order_id
     plan.assigned_user_id = payload.assigned_user_id
-    plan.planned_quantity = Decimal("0") if payload.plan_mode == "routine" else payload.planned_quantity
+    plan.planned_quantity = payload.planned_quantity
     plan.scheduled_start_at = scheduled_start_at
     plan.scheduled_end_at = scheduled_end_at
     plan.priority = payload.priority
@@ -1610,24 +1664,36 @@ def update_plan(plan_id: int, payload: ProductionPlanUpdate, current_user: User,
     return api_response(data={"id": plan.id, "plan_no": plan.plan_no, "status": plan.status})
 
 
-def convert_plan_to_task(plan_id: int, current_user: User, db: Session):
-    plan = db.execute(select(ProductionPlan).where(ProductionPlan.id == plan_id)).scalar_one_or_none()
+def convert_plan_to_task(plan_id: int, current_user: User, db: Session, settings: PlanTaskSettings | None = None):
+    plan = db.execute(select(ProductionPlan).where(ProductionPlan.id == plan_id).with_for_update()).scalar_one_or_none()
     if plan is None:
         raise HTTPException(status_code=404, detail="生产计划不存在")
-    if (plan.detail_json or {}).get("plan_mode") == "routine":
+    if (plan.detail_json or {}).get("plan_mode") == "routine" and plan.detail_json.get("routine_weekdays"):
         raise HTTPException(status_code=409, detail="日常生产计划按频率自动生成当天任务，无需手动转建")
     if plan.converted_task_id:
         raise HTTPException(status_code=409, detail="当前生产计划已转为生产任务")
+    if settings:
+        plan.assigned_user_id = settings.worker_id or plan.assigned_user_id
+        plan.planned_quantity = settings.planned_quantity or plan.planned_quantity
+        plan.line_name = settings.workshop if settings.workshop is not None else plan.line_name
+        if settings.notes is not None:
+            plan.scheduling_note = settings.notes
+        if "packaging_config_id" in settings.model_fields_set:
+            plan.detail_json = {**(plan.detail_json or {}), "packaging_config_id": settings.packaging_config_id}
+    if not plan.assigned_user_id or not plan.planned_quantity or not (plan.line_name or "").strip():
+        raise HTTPException(409, "转任务前请确认执行工人、期望产量和车间")
     payload = ProductionTaskCreate(
-        source_type="manual",
+        source_type="sales_order" if plan.sales_order_id else "manual", worker_id=plan.assigned_user_id, workshop=plan.line_name,
+        packaging_config_id=(plan.detail_json or {}).get("packaging_config_id"),
+        warehouse_id=(plan.detail_json or {}).get("warehouse_id"),
         sales_order_id=plan.sales_order_id,
         product_id=plan.product_id,
         planned_quantity=plan.planned_quantity,
         fluctuation_ratio=Decimal("0"),
-        notes=f"由生产计划 {plan.plan_no} 转建。{plan.scheduling_note or ''}".strip(),
+        notes=plan.scheduling_note,
         material_usages=[],
     )
-    result = create_task(payload, current_user, db)
+    result = create_task(payload, current_user, db, commit=False)
     task_id = result["data"]["id"] if isinstance(result, dict) else None
     if not task_id:
         raise HTTPException(status_code=500, detail="生产计划转建生产任务失败")
@@ -1647,39 +1713,42 @@ def convert_plan_to_task(plan_id: int, current_user: User, db: Session):
     return api_response(data={"id": plan.id, "plan_no": plan.plan_no, "production_task_id": task_id, "status": plan.status})
 
 
-def generate_routine_tasks_for_date(db: Session, current_user: User, run_date: date | None = None) -> list[dict]:
-    """将当天符合频率的日常计划转成无预设数量的生产任务。可被定时器或页面刷新调用。"""
+def generate_routine_tasks_for_date(db: Session, current_user: User | None, run_date: date | None = None) -> list[dict]:
+    """按计划快照生成当天任务。可被定时器或页面刷新调用。"""
     run_date = run_date or now_local().date()
     plans = db.execute(
         select(ProductionPlan).options(joinedload(ProductionPlan.assigned_user)).where(ProductionPlan.status == "planned")
     ).unique().scalars().all()
     created: list[dict] = []
     for plan in plans:
+        db.refresh(plan, with_for_update=True)
         detail = plan.detail_json or {}
-        if detail.get("plan_mode") != "routine":
+        if plan.status != "planned" or detail.get("plan_mode") != "routine":
             continue
         weekdays = set(detail.get("routine_weekdays") or [])
         if run_date.weekday() not in weekdays:
             continue
-        if plan.period_start and run_date < plan.period_start.date():
+        if not detail.get("factory_schedule") and plan.period_start and run_date < plan.period_start.date():
             continue
-        if plan.period_end and run_date > plan.period_end.date():
+        if not detail.get("factory_schedule") and plan.period_end and run_date > plan.period_end.date():
             continue
         exists = db.scalar(select(ProductionPlanRun.id).where(
             ProductionPlanRun.production_plan_id == plan.id, ProductionPlanRun.run_date == run_date,
-        ))
-        if exists:
+        ).with_for_update())
+        if exists or not plan.planned_quantity or not plan.line_name or not plan.assigned_user_id:
             continue
         # 计划未单独指派时仍归创建人，避免浏览页面的非生产人员成为任务负责人。
         owner = plan.assigned_user or db.get(User, plan.created_by_id) or current_user
         payload = ProductionTaskCreate(
-            source_type="routine_plan", product_id=plan.product_id, planned_quantity=Decimal("0"),
+            source_type="routine_plan", product_id=plan.product_id, planned_quantity=plan.planned_quantity,
+            worker_id=owner.id, workshop=plan.line_name, packaging_config_id=detail.get("packaging_config_id"),
+            warehouse_id=detail.get("warehouse_id"),
             notes=f"日常生产计划 {plan.plan_no} 于 {run_date.isoformat()} 自动生成。{plan.scheduling_note or ''}".strip(),
             material_usages=[],
         )
         # 缺少 BOM 等配置异常不应让生产计划列表整体不可访问；待配置完成后下次刷新会再尝试生成。
         try:
-            result = create_task(payload, owner, db)
+            result = create_task(payload, db.get(User, plan.created_by_id) or owner, db, commit=False)
         except HTTPException:
             db.rollback()
             continue

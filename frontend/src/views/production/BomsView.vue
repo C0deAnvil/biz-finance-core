@@ -97,7 +97,7 @@
           <thead>
             <tr>
               <th>原料</th>
-              <th>标准耗用量</th>
+              <th>标准单耗</th><th>最低单耗</th><th>最高单耗</th>
               <th class="operation-col">操作</th>
             </tr>
           </thead>
@@ -109,7 +109,9 @@
                 </el-select>
               </td>
               <td>
-                <input v-model.number="item.standard_quantity" type="number" min="0.01" step="0.01" />
+                <input aria-label="标准单耗" v-model.number="item.standard_quantity" type="number" min="0.0001" step="0.0001" /></td>
+              <td><input aria-label="最低单耗" v-model.number="item.min_quantity" type="number" min="0" step="0.0001" placeholder="默认标准单耗" /></td>
+              <td><input aria-label="最高单耗" v-model.number="item.max_quantity" type="number" min="0.0001" step="0.0001" placeholder="默认标准单耗" />
               </td>
               <td class="operation-cell">
                 <button class="danger-link" type="button" @click="removeItem(index)">删除</button>
@@ -288,6 +290,8 @@ function editBom(row) {
   form.notes = row.notes || ''
   form.items = (Array.isArray(row.items) ? row.items : []).map((item) => ({
     material_id: item.material_id || '',
+    min_quantity: item.min_quantity === '' ? null : item.min_quantity,
+    max_quantity: item.max_quantity === '' ? null : item.max_quantity,
     standard_quantity: Number(item.standard_quantity || 0)
   }))
   if (!form.items.length) {
@@ -336,6 +340,8 @@ async function submit() {
     notes: form.notes || '',
     items: form.items.map((item) => ({
       material_id: Number(item.material_id),
+      min_quantity: item.min_quantity === '' ? null : item.min_quantity,
+      max_quantity: item.max_quantity === '' ? null : item.max_quantity,
       standard_quantity: Number(item.standard_quantity)
     }))
   }

@@ -313,8 +313,21 @@ class WarehouseScanDesktop(tk.Tk):
             if not resolved.get("allowed"):
                 raise RuntimeError(resolved.get("message") or "当前条件不允许处理")
             key = uuid.uuid4().hex
+            plan = resolved.get("batch_plan") or []
+            if not plan:
+                raise RuntimeError("服务器未提供批次方案，请刷新或到库存页面核对")
+            lines = []
+            for item in plan:
+                for batch in item["batches"]:
+                    lines.append(f'{item["product"]} · {batch["batch_no"] or "历史无批号库存"} · {batch["quantity"]}')
+            answer = {"event": threading.Event(), "confirmed": False, "text": "\n".join(lines)}
+            self.events.put(("confirm_batches", answer))
+            answer["event"].wait()
+            if not answer["confirmed"]:
+                raise RuntimeError("已取消，请核对实物批号后重新操作")
+            batches = {str(item["sales_order_item_id"]): item["batches"] for item in plan}
             if resolved.get("action") == "placement":
-                result = self._api("/device/placement/confirm", config, payload={"barcode": barcode, "idempotency_key": key})
+                result = self._api("/device/placement/confirm", config, payload={"barcode": barcode, "idempotency_key": key, "batches_by_item": batches})
             else:
                 photo, digest = self._latest_photo(config)
                 captured_at = datetime.fromtimestamp(photo.stat().st_mtime).astimezone().isoformat()
@@ -325,7 +338,7 @@ class WarehouseScanDesktop(tk.Tk):
                         files={"file": (photo.name, handle, "image/png" if photo.suffix.lower() == ".png" else "image/jpeg")},
                         data={"barcode": barcode, "captured_at": captured_at},
                     )
-                result = self._api("/device/shipment/confirm", config, payload={"barcode": barcode, "proof_id": proof["proof_id"], "idempotency_key": key})
+                result = self._api("/device/shipment/confirm", config, payload={"barcode": barcode, "proof_id": proof["proof_id"], "idempotency_key": key, "batches_by_item": batches})
                 self.used_photo_hashes.add(digest)
             self.events.put((True, result.get("message") or resolved.get("message") or "处理成功"))
         except Exception as exc:
@@ -337,7 +350,12 @@ class WarehouseScanDesktop(tk.Tk):
         try:
             while True:
                 success, message = self.events.get_nowait()
-                if success == "done":
+                if success == "confirm_batches":
+                    try:
+                        message["confirmed"] = messagebox.askyesno("核对实物批号与数量", message["text"] + "\n\n实物与以上批次一致后确认。需要改选时请到库存页面操作。")
+                    finally:
+                        message["event"].set()
+                elif success == "done":
                     self.busy = False
                     self._focus_scan()
                 else:

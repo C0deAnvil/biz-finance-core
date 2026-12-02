@@ -63,11 +63,18 @@ def next_business_no(
     current_date = business_date or date.today()
     date_key = current_date.strftime('%Y%m%d')
     counter_key = sequence_key or prefix
+    if db.get_bind().dialect.name in {"mysql", "mariadb"}:
+        from sqlalchemy.dialects.mysql import insert
+        statement = insert(SequenceCounter).values(sequence_key=counter_key, business_date=date_key, current_value=1)
+        db.execute(statement.on_duplicate_key_update(current_value=SequenceCounter.current_value + 1))
+        value = db.scalar(select(SequenceCounter.current_value).where(
+            SequenceCounter.sequence_key == counter_key, SequenceCounter.business_date == date_key).with_for_update())
+        return f"{prefix}{date_key}{value:03d}"
     counter = db.execute(
         select(SequenceCounter).where(
             SequenceCounter.sequence_key == counter_key,
             SequenceCounter.business_date == date_key,
-        )
+        ).with_for_update().execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if counter is None:
         counter = SequenceCounter(sequence_key=counter_key, business_date=date_key, current_value=0)
@@ -751,6 +758,42 @@ def apply_inventory_change(
         # ORM-created fixtures / pre-upgrade rows may not yet carry the balance.
         previous_balance = (previous_qty * Decimal(inventory.avg_unit_cost)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
     previous_status = inventory.cost_status or "unpriced"
+    if product_id and batch_no:
+        from models import FactoryLot
+        lot = db.scalar(select(FactoryLot).where(FactoryLot.batch_no == batch_no))
+        if lot:
+            formal_receipt = related_type == "factory_lot" and related_id == lot.id and lot.status == "putaway" and quantity > 0
+            if not formal_receipt and lot.status != "stored":
+                raise HTTPException(409, "该生产批次尚未正式入库，不能用于库存作业")
+    if product_id and quantity < 0:
+        from services.sales_batches import reserved
+        held = reserved(db, warehouse_id, product_id, batch_no)
+        if batch_no:
+            physical = db.scalar(select(InventoryBatch.quantity).where(
+                InventoryBatch.warehouse_id == warehouse_id, InventoryBatch.product_id == product_id,
+                InventoryBatch.batch_no == batch_no)) or Decimal(0)
+        else:
+            batched = db.scalars(select(InventoryBatch.quantity).where(
+                InventoryBatch.warehouse_id == warehouse_id, InventoryBatch.product_id == product_id,
+                InventoryBatch.quantity > 0)).all()
+            physical = previous_qty - sum(batched, Decimal(0))
+        if -quantity > physical - held:
+            raise HTTPException(409, "该批次余量已被销售置货锁定或数量不足")
+    if product_id and quantity < 0:
+        # Released factory stock must follow its physical lot on every outbound movement.
+        from models import FactoryLot
+        tracked = db.execute(select(InventoryBatch.batch_no, InventoryBatch.quantity)
+            .join(FactoryLot, FactoryLot.batch_no == InventoryBatch.batch_no)
+            .where(InventoryBatch.product_id == product_id, InventoryBatch.warehouse_id == warehouse_id,
+                   InventoryBatch.quantity > 0).with_for_update()).all()
+        balances = dict(tracked)
+        if batch_no and batch_no not in balances and db.scalar(select(FactoryLot.id).where(FactoryLot.batch_no == batch_no)):
+            raise HTTPException(409, "该生产批次尚未在此仓上架或已出完")
+        if batch_no in balances:
+            if -quantity > balances[batch_no]:
+                raise HTTPException(409, "该成品批号库存不足")
+        elif -quantity > previous_qty - sum(balances.values(), Decimal(0)):
+            raise HTTPException(409, "请填写实际出库的生产批号，按批次核对数量")
     inventory.quantity = previous_qty + quantity
     if inventory.quantity < 0:
         raise ValueError('库存数量不能小于0')

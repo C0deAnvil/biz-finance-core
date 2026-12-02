@@ -117,12 +117,19 @@ class QueueActionRequest(BaseModel):
     action: str = Field(..., pattern="^(placed|shipped)$")
 
 
+class SalesBatchInput(BaseModel):
+    batch_no: str | None = Field(None, max_length=80)
+    quantity: Decimal = Field(..., gt=0, decimal_places=4)
+
+
 class PlacementItemInput(BaseModel):
+    batches: list[SalesBatchInput] = Field(default_factory=list)
     sales_order_item_id: int
-    placed_quantity: Decimal = Field(..., ge=0)
+    placed_quantity: Decimal = Field(..., ge=0, decimal_places=4)
 
 
 class PlacementActionRequest(BaseModel):
+    idempotency_key: str | None = Field(None, min_length=8, max_length=80)
     action: str = Field(..., pattern="^placed$")
     items: list[PlacementItemInput]
     # 扫码作业必须整单成功或整单失败；普通页面仍可按原流程分批置货。
@@ -130,11 +137,14 @@ class PlacementActionRequest(BaseModel):
 
 
 class SalesShipmentItemInput(BaseModel):
+    batches: list[SalesBatchInput] = Field(default_factory=list)
+    batch_no: str | None = Field(None, max_length=80)
     sales_order_item_id: int
-    shipped_quantity: Decimal = Field(..., ge=0)
+    shipped_quantity: Decimal = Field(..., ge=0, decimal_places=4)
 
 
 class SalesShipmentRequest(BaseModel):
+    idempotency_key: str | None = Field(None, min_length=8, max_length=80)
     items: list[SalesShipmentItemInput]
     remark: str | None = None
     force: bool = False

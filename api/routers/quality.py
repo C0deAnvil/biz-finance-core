@@ -98,7 +98,7 @@ def _purchase_quality_target_warehouse_id(db: Session, order_item: PurchaseOrder
 
 def _is_failed_grade(grade: str | None) -> bool:
     normalized = str(grade or "").strip().lower()
-    return normalized in {"不合格", "ng", "fail", "failed"}
+    return normalized in {"不合格", "不合格品", "ng", "fail", "failed"}
 
 
 def _serialize_inspection(inspection: QualityInspection) -> dict:
@@ -143,6 +143,7 @@ def _serialize_quality_task(
     related_task_map: dict[int, ProductionTask] | None = None,
     warehouse_name: str | None = None,
     sample: SupplierSample | None = None,
+    batch_quantity: Decimal | None = None,
 ) -> dict:
     passed_tests = sum(1 for item in inspections if item.is_passed)
     latest_grade = inspections[-1].grade if inspections else None
@@ -181,6 +182,7 @@ def _serialize_quality_task(
         "sample_quantity": float(sample.received_quantity or sample.quantity) if sample else None,
         "source_type": source_type,
         "source_category": task.source_category,
+        "batch_quantity": batch_quantity,
         "source_label": source_label,
         "product_id": sample.product_id if sample else transfer.product_id if transfer else (production_task.product_id if production_task else None),
         "product_name": item_name,
@@ -266,7 +268,7 @@ def _serialize_quality_task(
 
 
 def _ensure_failed_task(task: QualityTask, inspections: list[QualityInspection]) -> None:
-    if not inspections or all(item.grade != "不合格" and item.is_passed for item in inspections):
+    if not inspections or all(not _is_failed_grade(item.grade) and item.is_passed for item in inspections):
         raise HTTPException(status_code=409, detail="当前质检任务不存在不合格结果")
 
 
@@ -504,6 +506,10 @@ def list_quality_tasks(current_user: User = Depends(get_current_user), db: Sessi
                 if warehouse_id is None or warehouse_id in scoped_set:
                     filtered.append(task)
             tasks = filtered
+    if current_user.role.code == "quality":
+        eligible = {w for w in {t.target_warehouse_id for t in tasks if t.source_category == "factory_batch"}
+                    if current_user.id in resolve_quality_recipients_for_warehouse(db, warehouse_id=w, fallback_user_ids=[])}
+        tasks = [t for t in tasks if t.source_category != "factory_batch" or t.target_warehouse_id in eligible]
     task_ids = [row.id for row in tasks]
     sample_map = {
         row.quality_task_id: row
@@ -559,6 +565,9 @@ def list_quality_tasks(current_user: User = Depends(get_current_user), db: Sessi
         for row in db.execute(select(Warehouse).where(Warehouse.id.in_(warehouse_ids or [-1]))).scalars().all()
     } if warehouse_ids else {}
 
+    from models import FactoryLot
+    batch_quantities = dict(db.execute(select(FactoryLot.quality_task_id, FactoryLot.quantity - FactoryLot.sample_quantity)
+        .where(FactoryLot.quality_task_id.in_(task_ids))).all())
     return api_response(
         data=[
             _serialize_quality_task(
@@ -573,7 +582,7 @@ def list_quality_tasks(current_user: User = Depends(get_current_user), db: Sessi
                     (production_tasks.get(task.production_task_id).warehouse_id if production_tasks.get(task.production_task_id) else None)
                     or 0
                 ),
-                sample_map.get(task.id),
+                sample_map.get(task.id), batch_quantities.get(task.id),
             )
             for task in tasks
         ]
@@ -775,6 +784,8 @@ def assign_quality_task(
     )
     if inspector is None:
         raise HTTPException(status_code=404, detail="指定人员不是在岗质检员")
+    if task.source_category == "factory_batch" and inspector.role.code != "quality_super" and inspector.id not in resolve_quality_recipients_for_warehouse(db, warehouse_id=task.target_warehouse_id, fallback_user_ids=[]):
+        raise HTTPException(409, "请选择该仓库的质检员")
     old_id = task.assigned_inspector_id
     task.assigned_inspector_id = inspector.id
     task.assigned_by_id = current_user.id
@@ -813,6 +824,8 @@ def get_quality_task_detail(task_id: int, current_user: User = Depends(get_curre
     task = db.execute(select(QualityTask).where(QualityTask.id == task_id)).scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="质检任务不存在")
+    if task.source_category == "factory_batch" and current_user.role.code == "quality" and current_user.id not in resolve_quality_recipients_for_warehouse(db, warehouse_id=task.target_warehouse_id, fallback_user_ids=[]):
+        raise HTTPException(403, "仅目标仓库质检员可查看本批次")
     if task.stock_transfer_id and current_user.role.code == "quality":
         scoped = get_inventory_scope_warehouse_ids(db, current_user)
         if task.assigned_inspector_id != current_user.id and (scoped is None or task.target_warehouse_id not in scoped):
@@ -876,7 +889,7 @@ def create_inspection(
     current_user: User = Depends(require_roles("quality", "quality_super", "manager", "chairman")),
     db: Session = Depends(get_db),
 ):
-    task = db.execute(select(QualityTask).where(QualityTask.id == payload.quality_task_id)).scalar_one_or_none()
+    task = db.execute(select(QualityTask).where(QualityTask.id == payload.quality_task_id).with_for_update()).scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="质检任务不存在")
     if task.status in {"completed", "rejected", "scrapped", "rework_created"}:
@@ -925,7 +938,12 @@ def create_inspection(
     production_task = db.execute(
         select(ProductionTask).options(joinedload(ProductionTask.product)).where(ProductionTask.id == task.production_task_id)
     ).scalar_one_or_none()
-    passed = payload.is_passed and not _is_failed_grade(payload.grade)
+    passed = not _is_failed_grade(payload.grade)
+    if payload.is_passed is not None and payload.is_passed != passed:
+        raise HTTPException(409, "通过状态与质检等级不一致，请核对")
+    if task.source_category == "factory_batch":
+        from services.factory_batches import inspect
+        passed = inspect(db, task, current_user, payload)
     inspection = QualityInspection(
         quality_task_id=task.id,
         inspector_user_id=current_user.id,
@@ -939,6 +957,12 @@ def create_inspection(
     )
     db.add(inspection)
     db.flush()
+    if task.source_category == "factory_batch":
+        complete_todos(db, business_type="quality_task", business_id=task.id)
+        write_operation_log(db, user_id=current_user.id, module="quality", action="inspect_factory_batch",
+                            content=task.batch_no, after_data={"report": payload.report_attachment_id, "grade": payload.grade})
+        db.commit()
+        return api_response(data={"id": inspection.id, "status": task.status})
     if sample:
         task.status = "completed"
         sample.status = "completed"
@@ -1016,6 +1040,8 @@ def create_rework_task(
     task = db.execute(select(QualityTask).where(QualityTask.id == task_id)).scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="质检任务不存在")
+    if task.source_category == "factory_batch":
+        raise HTTPException(409, "请在生产批次作业中处理该批次")
     if task.source_category == "supplier_sample":
         raise HTTPException(status_code=409, detail="供应商样品质检不参与生产返工流程")
     inspections = db.execute(select(QualityInspection).where(QualityInspection.quality_task_id == task.id)).scalars().all()
@@ -1169,6 +1195,8 @@ def create_scrap_record(
     task = db.execute(select(QualityTask).where(QualityTask.id == task_id)).scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="质检任务不存在")
+    if task.source_category == "factory_batch":
+        raise HTTPException(409, "请在生产批次作业中处理该批次")
     if task.source_category == "supplier_sample":
         raise HTTPException(status_code=409, detail="供应商样品质检不参与库存报废流程")
     inspections = db.execute(select(QualityInspection).where(QualityInspection.quality_task_id == task.id)).scalars().all()
@@ -1283,6 +1311,8 @@ def allow_inbound(
     task = db.execute(select(QualityTask).where(QualityTask.id == task_id)).scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="质检任务不存在")
+    if task.source_category == "factory_batch":
+        raise HTTPException(409, "请在生产批次作业中处理该批次")
     if task.source_category == "supplier_sample":
         raise HTTPException(status_code=409, detail="供应商样品不计入库存，不能准许入库")
     if task.status != "ready_for_inbound":
@@ -1518,6 +1548,8 @@ def create_inbound_application(
     task = db.execute(select(QualityTask).options(joinedload(QualityTask.inspections)).where(QualityTask.id == payload.quality_task_id)).unique().scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="质检任务不存在")
+    if task.source_category == "factory_batch":
+        raise HTTPException(409, "请在生产批次作业中处理该批次")
     if task.source_category == "supplier_sample":
         raise HTTPException(status_code=409, detail="供应商样品不计入库存，不能申请入库")
     production_task = db.execute(select(ProductionTask).where(ProductionTask.id == task.production_task_id)).scalar_one_or_none()
@@ -1529,7 +1561,7 @@ def create_inbound_application(
         raise HTTPException(status_code=409, detail="当前质检任务存在不合格结果，请先处理返工或报废")
     if len(task.inspections) < task.required_tests:
         raise HTTPException(status_code=409, detail="质检次数未达标")
-    if any(inspection.grade == "不合格" for inspection in task.inspections):
+    if any(_is_failed_grade(inspection.grade) or not inspection.is_passed for inspection in task.inspections):
         raise HTTPException(status_code=409, detail="存在不合格结果，不能提交入库申请")
     existing = db.execute(
         select(QualityInboundApplication).where(QualityInboundApplication.quality_task_id == task.id)

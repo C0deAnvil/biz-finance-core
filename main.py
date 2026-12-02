@@ -70,15 +70,27 @@ async def lifespan(app: FastAPI):
                 logging.exception("Failed to purge expired print or scan records")
             await asyncio.sleep(3600)
 
+    def generate_today():
+        from services.production_service import generate_routine_tasks_for_date
+        with SessionLocal() as session:
+            generate_routine_tasks_for_date(session, None)
+
+    async def run_daily_plans():
+        while True:
+            try:
+                await asyncio.to_thread(generate_today)
+            except Exception:
+                logging.exception("Failed to generate daily production tasks")
+            await asyncio.sleep(300)
+
+    plan_task = asyncio.create_task(run_daily_plans())
     cleanup_task = asyncio.create_task(clean_device_records())
     try:
         yield
     finally:
         cleanup_task.cancel()
-        try:
-            await cleanup_task
-        except asyncio.CancelledError:
-            pass
+        plan_task.cancel()
+        await asyncio.gather(cleanup_task, plan_task, return_exceptions=True)
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)

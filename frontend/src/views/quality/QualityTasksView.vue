@@ -38,7 +38,7 @@
         </el-table-column>
         <el-table-column label="最新等级" width="110">
           <template #default="scope">
-            <el-tag v-if="scope.row.latest_grade" :type="scope.row.latest_grade === '不合格' ? 'danger' : 'success'">{{ scope.row.latest_grade }}</el-tag>
+            <el-tag v-if="scope.row.latest_grade" :type="['不合格','不合格品'].includes(scope.row.latest_grade) ? 'danger' : 'success'">{{ scope.row.latest_grade }}</el-tag>
             <span v-else>-</span>
           </template>
         </el-table-column>
@@ -161,15 +161,13 @@
         <el-form-item label="结果描述"><el-input v-model="inspectionForm.result_text" type="textarea" :rows="4" /></el-form-item>
         <el-form-item label="产品等级">
           <el-select v-model="inspectionForm.grade" style="width: 100%">
-            <el-option label="A" value="A" />
-            <el-option label="B" value="B" />
-            <el-option label="C" value="C" />
-            <el-option label="不合格" value="不合格" />
+            <el-option v-for="grade in ['优级品','高级品','合格品','不合格品']" :key="grade" :label="grade" :value="grade" />
           </el-select>
         </el-form-item>
-        <el-form-item label="是否通过"><el-switch v-model="inspectionForm.is_passed" /></el-form-item>
-        <el-form-item label="检验数量"><el-input-number v-model="inspectionForm.inspected_quantity" :min="0.01" style="width: 100%" /></el-form-item>
-        <el-form-item label="取样耗用"><el-input-number v-model="inspectionForm.sample_consumption_qty" :min="0" :precision="2" style="width: 100%" /></el-form-item>
+        <el-form-item v-if="activeTask?.source_category === 'factory_batch'" label="检测报告"><input type="file" accept=".pdf,.jpg,.jpeg,.png,.xlsx,.xls" @change="reportFile = $event.target.files[0]" /></el-form-item>
+
+        <el-form-item label="检验数量"><el-input-number v-model="inspectionForm.inspected_quantity" :min="0.0001" :precision="4" style="width: 100%" /></el-form-item>
+        <el-form-item label="取样耗用"><el-input-number v-model="inspectionForm.sample_consumption_qty" :min="0" :precision="4" style="width: 100%" /></el-form-item>
         <el-form-item label="报告摘要"><el-input v-model="inspectionForm.report_summary" type="textarea" :rows="3" /></el-form-item>
       </el-form>
       <template #footer>
@@ -219,11 +217,12 @@
         <el-descriptions-item label="来源任务">{{ detail.production_task_no || '-' }}</el-descriptions-item>
         <el-descriptions-item label="流程提示">{{ detail.workflow_hint || '-' }}</el-descriptions-item>
       </el-descriptions>
+      <AttachmentUploader v-if="detail?.source_category === 'factory_batch'" business-type="factory_qc" :business-id="detail.id" readonly />
       <div class="detail-toolbar mt-16"><span>质检记录</span></div>
       <el-table :data="detail?.inspections || []" stripe>
         <el-table-column prop="sequence_no" label="序号" width="80" />
         <el-table-column prop="grade" label="等级" width="110">
-          <template #default="scope"><el-tag :type="scope.row.grade === '不合格' ? 'danger' : 'success'">{{ scope.row.grade }}</el-tag></template>
+          <template #default="scope"><el-tag :type="['不合格','不合格品'].includes(scope.row.grade) ? 'danger' : 'success'">{{ scope.row.grade }}</el-tag></template>
         </el-table-column>
         <el-table-column prop="is_passed" label="是否通过" width="100">
           <template #default="scope">{{ scope.row.is_passed ? '通过' : '不通过' }}</template>
@@ -256,6 +255,7 @@
 </template>
 
 <script setup>
+import { upload } from "../../api/client"
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/button/style/css'
 import 'element-plus/es/components/card/style/css'
@@ -341,7 +341,8 @@ const canAssignQuality = computed(() => ['quality_super', 'manager', 'chairman',
 const filters = reactive({ status: '', keyword: '' })
 const activeCategory = ref('mine')
 const createForm = reactive({ purchase_order_id: null, required_tests: 1, remark: '', assigned_inspector_id: null })
-const inspectionForm = reactive({ sequence_no: 1, result_text: '', grade: 'A', is_passed: true, inspected_quantity: 1, sample_consumption_qty: 0, report_summary: '' })
+const reportFile = ref(null)
+const inspectionForm = reactive({ sequence_no: 1, result_text: '', grade: '合格品', is_passed: true, inspected_quantity: 1, sample_consumption_qty: 0, report_summary: '' })
 const reworkForm = reactive({ quantity: 1, reason: '' })
 const scrapForm = reactive({ quantity: 1, reason: '' })
 
@@ -357,7 +358,8 @@ const filteredRows = computed(() => {
 const activeRows = computed(() => filteredRows.value.filter((item) => {
   if (['completed', 'rework_created', 'scrapped'].includes(item.status)) return false
   if (activeCategory.value === 'mine') return isAssignedToMe(item)
-  if (activeCategory.value === 'other') return !['purchase', 'production', 'supplier_sample'].includes(item.source_category)
+  if (activeCategory.value === 'other') return !['purchase', 'production', 'factory_batch', 'supplier_sample'].includes(item.source_category)
+  if (item.source_category === "factory_batch") return activeCategory.value === "production"
   return item.source_category === activeCategory.value
 }))
 const historyRows = computed(() => filteredRows.value.filter((item) => ['completed', 'rework_created', 'scrapped'].includes(item.status)))
@@ -484,9 +486,10 @@ function openInspection(row) {
   activeTask.value = row
   inspectionForm.sequence_no = Number(row.completed_tests || 0) + 1
   inspectionForm.result_text = ''
-  inspectionForm.grade = 'A'
+  reportFile.value = null
+  inspectionForm.grade = '合格品'
   inspectionForm.is_passed = true
-  inspectionForm.inspected_quantity = row.source_type === 'supplier_sample' ? Number(row.sample_quantity || 1) : 1
+  inspectionForm.inspected_quantity = Number(row.batch_quantity ?? row.sample_quantity ?? 1)
   inspectionForm.sample_consumption_qty = 0
   inspectionForm.report_summary = ''
   inspectionVisible.value = true
@@ -494,7 +497,17 @@ function openInspection(row) {
 
 async function submitInspection() {
   try {
-    const result = await post('/api/quality/inspections', { ...inspectionForm, quality_task_id: activeTask.value.id })
+    let report_attachment_id
+    if (activeTask.value.source_category === 'factory_batch') {
+      if (!reportFile.value) return ElMessage.warning('请上传本批检测报告')
+      const data = new FormData()
+      data.append('business_type', 'factory_qc')
+      data.append('business_id', activeTask.value.id)
+      data.append('attachment_type', '检测报告')
+      data.append('file', reportFile.value)
+      report_attachment_id = (await upload('/api/files/upload', data)).id
+    }
+    const result = await post('/api/quality/inspections', { ...inspectionForm, is_passed: inspectionForm.grade !== "不合格品", report_attachment_id, quality_task_id: activeTask.value.id })
     ElMessage.success(
       result?.status === 'completed' && activeTask.value?.source_category === 'return'
         ? '退换货质检已通过，并已生成后续入库作业'
@@ -502,6 +515,7 @@ async function submitInspection() {
     )
     inspectionVisible.value = false
     await load()
+    if (report_attachment_id) return
     attachmentTargetId.value = result.id
     attachmentVisible.value = true
   } catch (error) {

@@ -69,10 +69,10 @@ def test_supplier_sample_receipt_quality_and_no_inventory_movement():
             receive_sample(sample_id, SampleReceive(received_quantity=Decimal("2.4")), current_user=keeper, db=db)
         assert duplicate.value.status_code == 409
         with pytest.raises(HTTPException) as over_quantity:
-            create_inspection(InspectionCreate(quality_task_id=task_id, sequence_no=1, result_text="超量", grade="A",
+            create_inspection(InspectionCreate(quality_task_id=task_id, sequence_no=1, result_text="超量", grade="优级品",
                                                inspected_quantity=Decimal("3")), current_user=inspector, db=db)
         assert over_quantity.value.status_code == 409
-        create_inspection(InspectionCreate(quality_task_id=task_id, sequence_no=1, result_text="外观与纯度合格", grade="A",
+        create_inspection(InspectionCreate(quality_task_id=task_id, sequence_no=1, result_text="外观与纯度合格", grade="优级品",
                                            inspected_quantity=Decimal("2.4"), report_summary="符合样品检验标准"),
                           current_user=inspector, db=db)
         db.refresh(sample)
@@ -123,7 +123,7 @@ def test_supplier_sample_receipt_quality_and_no_inventory_movement():
         second_id = second["data"]["id"]
         second_task_id = receive_sample(second_id, SampleReceive(received_quantity=Decimal("1")), current_user=keeper, db=db)["data"]["quality_task_id"]
         create_inspection(InspectionCreate(quality_task_id=second_task_id, sequence_no=1, result_text="纯度不达标",
-                                           grade="不合格", is_passed=False, inspected_quantity=Decimal("1")),
+                                           grade="不合格品", is_passed=False, inspected_quantity=Decimal("1")),
                           current_user=inspector, db=db)
         latest = list_samples(supplier_id=supplier.id, current_user=purchaser, db=db)["data"][0]
         assert latest["sample_no"] == second["data"]["sample_no"]

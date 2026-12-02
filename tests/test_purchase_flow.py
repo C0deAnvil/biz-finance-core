@@ -144,7 +144,7 @@ def test_purchase_receipt_quality_inbound_full_chain(client, login):
     task_id = quality_task["id"]
 
     # 质检合格 → 质检任务准许入库
-    submit_inspection(client, login, quality_task_id=task_id, sequence_no=1, grade="A", quantity=10, passed=True)
+    submit_inspection(client, login, quality_task_id=task_id, sequence_no=1, grade="优级品", quantity=10, passed=True)
     login("quality01")
     resp = client.get(f"/api/quality/tasks/{task_id}")
     assert resp.status_code == 200

@@ -961,6 +961,14 @@ def delete_order(order_id: int, current_user: User = Depends(require_roles("sale
     if downsteam_count:
         raise HTTPException(status_code=409, detail="订单已产生生产/采购/退货下游单据,不允许删除")
 
+    from models import ProductionSupplyAllocation
+    supply_links = db.scalar(select(func.count(ProductionSupplyAllocation.id)).join(
+        FulfillmentDemand, FulfillmentDemand.id == ProductionSupplyAllocation.demand_id,
+    ).where(FulfillmentDemand.sales_order_id == order.id))
+    if supply_links:
+        raise HTTPException(409, "该订单已有生产供应分配记录，请保留单据并释放剩余占货")
+    from services.sales_service._common import release_order_reservation
+    release_order_reservation(db, order=order)
     # 清理补货需求引用(历史数据可能挂明细外键)
     demand_where = (
         [FulfillmentDemand.sales_order_id == order.id]

@@ -6,6 +6,7 @@
       <el-col :span="8"><el-card shadow="hover"><div class="summary-label">当前角色</div><div class="summary-value text-primary">{{ auth.user?.role_name || '-' }}</div></el-card></el-col>
     </el-row>
 
+    <FactoryBatchWork approvals />
     <PageSection title="审批中心" description="统一处理待审批单据；单据内容只读，审批意见与实付/实收金额、批准数量可在详情中填写。">
       <template #actions>
         <el-date-picker
@@ -156,6 +157,7 @@
 </template>
 
 <script setup>
+import FactoryBatchWork from "../../components/FactoryBatchWork.vue"
 import 'element-plus/es/components/date-picker/style/css'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'

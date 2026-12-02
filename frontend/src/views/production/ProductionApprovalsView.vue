@@ -1,5 +1,6 @@
 ﻿<template>
   <div class="page-stack">
+    <FactoryBatchWork approvals />
     <el-row :gutter="12" class="summary-row">
       <el-col :span="6"><el-card shadow="hover"><div class="summary-label">申请总数</div><div class="summary-value">{{ filteredRows.length }}</div></el-card></el-col>
       <el-col :span="6"><el-card shadow="hover"><div class="summary-label">待审批</div><div class="summary-value text-warning">{{ pendingCount }}</div></el-card></el-col>
@@ -75,6 +76,7 @@
 </template>
 
 <script setup>
+import FactoryBatchWork from "../../components/FactoryBatchWork.vue"
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
 import 'element-plus/es/components/button/style/css'

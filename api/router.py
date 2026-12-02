@@ -13,6 +13,8 @@ from api.routers.accounts import router as accounts_router
 from api.routers.inventory import router as inventory_router_list
 from api.routers.logistics import router as logistics_router
 from api.routers.master_data import router as master_data_router
+from api.routers.factory import router as factory_router
+from api.routers.production_supply import router as production_supply_router
 from api.routers.production import router as production_router
 from api.routers.purchases import router as purchases_router
 from api.routers.printing import router as printing_router
@@ -41,6 +43,8 @@ api_router.include_router(logistics_router)
 api_router.include_router(purchases_router)
 api_router.include_router(printing_router)
 api_router.include_router(warehouse_scanning_router)
+api_router.include_router(factory_router)
+api_router.include_router(production_supply_router)
 api_router.include_router(production_router)
 api_router.include_router(quality_router)
 api_router.include_router(realtime_router)

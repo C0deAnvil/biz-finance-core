@@ -1,16 +1,4 @@
-"""生产流程测试:补货需求 → 生产任务 → 领料审批/出库 → 完工 → 质检 → 准许入库 → 成品入库。
-
-覆盖接口:
-- POST /api/inventory/fulfillment-demands(手动补货需求,按产品类型路由)
-- POST /api/production/tasks、GET /tasks/{id}
-- POST /api/production/tasks/{id}/material-request
-- POST /api/production/special-requests/{usage_id}/approve(库存领料审批)
-- POST /api/inventory/operation-requests/{id}/complete(原料出库)
-- POST /api/production/tasks/{id}/complete(完工,自动生成质检)
-- POST /api/quality/inspections、POST /api/quality/tasks/{id}/allow-inbound
-- POST /api/production/tasks/{id}/inbound(提交入库作业)
-- POST /api/inventory/operation-requests/{id}/approve|complete(成品入库)
-"""
+"""生产补货需求与分批领料、待检实收、逐批质检和正式上架的接口测试。"""
 
 from helpers import (
     allow_quality_inbound,
@@ -136,41 +124,67 @@ def test_manual_demand_routes_production(client, login):
     assert demand.get("status") == "pending", demand
 
 
-def test_production_task_full_chain(client, login):
-    """生产全链:需求 → 任务 → 领料 → 完工 → 质检合格 → 准许入库 → 成品入库 → 库存增加。"""
-    product_id, material_id, warehouses = _create_production_setup(client, login, planned_quantity=10)
-    demand_id = _create_demand(client, login, product_id, shortage=10)
+def test_production_task_full_chain(client, login, tmp_path, monkeypatch):
+    """从正式 HTTP 入口核对实际出库、纸质凭证、待检实收和库管上架。"""
+    from decimal import Decimal
+    from sqlalchemy import select
+    from config import settings
+    from database import SessionLocal
+    from models import BOM, BOMItem, Material, Product, User, Warehouse
+    from services.core import apply_inventory_change
 
-    task_id = _create_task(client, login, product_id=product_id, demand_id=demand_id, planned_quantity=10)
-    detail = _task_detail(client, login, task_id)
-    assert detail["status"] == "pending_material", detail
-    assert detail.get("task_no"), detail
+    from dataclasses import replace
+    monkeypatch.setattr("api.routers.files.settings", replace(settings, upload_dir=tmp_path))
+    with SessionLocal() as db:
+        raw = db.scalar(select(Warehouse).where(Warehouse.code == "LANGFANG_RAW"))
+        qc = db.scalar(select(User).where(User.username == "quality01"))
+        # This fixture has its own warehouse and inspector assignment.
+        wh = Warehouse(code=uniq("WH"), name=uniq("测试成品仓"), warehouse_type="finished", qc_user_id=qc.id)
+        product = Product(product_code=uniq("P"), name=uniq("成品"), unit="吨", fulfillment_mode="production")
+        material = Material(material_code=uniq("M"), name=uniq("原料"))
+        db.add_all([wh, product, material])
+        db.flush()
+        bom = BOM(product_id=product.id)
+        db.add(bom)
+        db.flush()
+        db.add(BOMItem(bom_id=bom.id, material_id=material.id, standard_quantity=Decimal(1)))
+        input_batch = uniq("RAW")
+        apply_inventory_change(db, warehouse_id=raw.id, material_id=material.id, quantity=Decimal(3),
+                               transaction_type="purchase_inbound", batch_no=input_batch, unit_cost=Decimal(12))
+        db.commit()
+        product_id, material_id, warehouse_id = product.id, material.id, wh.id
 
-    # 需求转任务后剩余为 0 → 需求应转已处理
-    demand = _find_demand(client, login, demand_id)
-    assert demand.get("status") == "converted"
+    def post(path, **kwargs):
+        response = client.post(path, **kwargs)
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
 
-    _production_material_issue_full(client, login, task_id=task_id)
+    def upload(kind, ident):
+        return post("/api/files/upload", data={"business_type": kind, "business_id": ident, "attachment_type": "核算凭证"},
+                    files={"file": ("proof.pdf", b"%PDF-1.4 test proof", "application/pdf")})["id"]
 
-    _complete_task(client, login, task_id, produced=10)
-    detail = _task_detail(client, login, task_id)
-    assert detail["status"] == "waiting_quality", detail
-    assert detail.get("batch_no"), "完工后应生成批次号"
-
-    # 质检合格(生产质检任务批次号 = 任务批次号)
-    quality_task = find_quality_task_by_batch(client, login, batch_no=detail["batch_no"])
-    submit_inspection(client, login, quality_task_id=quality_task["id"], sequence_no=1, grade="A", quantity=10, passed=True)
-    allow_quality_inbound(client, login, quality_task_id=quality_task["id"])
-
-    # 提交入库 → 库管直接入库(入库不再需要经理审批)
     login("production01")
-    resp = client.post(f"/api/production/tasks/{task_id}/inbound", json={"remark": "pytest 成品入库"})
-    assert resp.status_code == 200, f"提交成品入库失败: {resp.text}"
-
-    op = find_operation_request(client, login, category="production_quality_inbound", source_id=task_id, statuses={"pending"})
-    complete_operation_request(client, login, request_id=op["id"], items=request_operation_items(op))
-
-    detail = _task_detail(client, login, task_id)
-    assert detail["status"] == "completed", f"入库后任务应为已完成,实际: {detail['status']}"
-    stock = stock_of(client, login, warehouse_id=warehouses["finished"], product_id=product_id)
-    assert stock >= 10, f"入库后成品库存应 >= 10,实际: {stock}"
+    task = post("/api/production/tasks", json={"product_id": product_id, "planned_quantity": "1.4",
+                "workshop": "测试车间", "warehouse_id": warehouse_id})
+    route = f"/api/production/factory/{task['id']}"
+    post(route + "/materials", json={"kind": "issue", "material_id": material_id, "quantity": "1.4"})
+    login("inventory_super01")
+    ticket = client.get(route).json()["data"]["tickets"][0]["id"]
+    post(f"{route}/tickets/{ticket}/post", json={"quantity": "1.4", "batch_no": input_batch,
+                                                 "attachment_id": upload("factory_ticket", ticket)})
+    post(route + "/receipt", json={"quantity": "1.4", "confirmation": "1.4", "location": "待检一排",
+         "attachment_id": upload("factory_receipt", task["id"]), "lot_inputs": [{str(ticket): 1}, {str(ticket): ".4"}]})
+    lots = client.get(route).json()["data"]["lots"]
+    assert len(lots) == 2
+    assert stock_of(client, login, warehouse_id=warehouse_id, product_id=product_id) == 0
+    for lot in lots:
+        login("quality01")
+        report = upload("factory_qc", lot["quality_id"])
+        post("/api/quality/inspections", json={"quality_task_id": lot["quality_id"], "sequence_no": 1,
+             "result_text": "检验合格", "grade": "高级品", "inspected_quantity": lot["quantity"], "report_attachment_id": report})
+        login("inventory_super01")
+        post(f"{route}/lots/{lot['id']}/move", json={"quantity": lot["quantity"], "location": "成品二排"})
+    login("production01")
+    post(route + "/close", json={"approve": True})
+    assert _task_detail(client, login, task["id"])["status"] == "completed"
+    assert stock_of(client, login, warehouse_id=warehouse_id, product_id=product_id) == 1.4

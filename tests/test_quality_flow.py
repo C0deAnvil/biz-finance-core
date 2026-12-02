@@ -63,7 +63,7 @@ def test_manual_quality_task_pass_flow(client, login):
     task_id = task["id"]
     assert task.get("status") in {"pending", "inspecting"}, task
 
-    result = submit_inspection(client, login, quality_task_id=task_id, sequence_no=1, grade="A", quantity=10, passed=True)
+    result = submit_inspection(client, login, quality_task_id=task_id, sequence_no=1, grade="优级品", quantity=10, passed=True)
     assert result.get("status") == "ready_for_inbound", f"合格结果应达到准许入库,实际: {result}"
 
     login("quality01")
@@ -79,7 +79,7 @@ def test_quality_fail_grade_sets_pending_disposition(client, login):
     task = _create_manual_quality_task(client, login, product_id=product_id)
     task_id = task["id"]
 
-    result = submit_inspection(client, login, quality_task_id=task_id, sequence_no=1, grade="不合格", quantity=10, passed=False)
+    result = submit_inspection(client, login, quality_task_id=task_id, sequence_no=1, grade="不合格品", quantity=10, passed=False)
     assert result.get("status") == "pending_disposition", f"不合格记录应进入待处理,实际: {result}"
 
     # 待处理任务可以发起返工
@@ -95,7 +95,7 @@ def test_quality_rework_disallowed_when_passed(client, login):
     product_id = create_production_product(client, login)
     task = _create_manual_quality_task(client, login, product_id=product_id)
     task_id = task["id"]
-    submit_inspection(client, login, quality_task_id=task_id, sequence_no=1, grade="合格", quantity=10, passed=True)
+    submit_inspection(client, login, quality_task_id=task_id, sequence_no=1, grade="合格品", quantity=10, passed=True)
 
     login("quality01")
     resp = client.post(f"/api/quality/tasks/{task_id}/rework", json={"quantity": 5, "reason": "pytest 重复返工"})
@@ -107,7 +107,7 @@ def test_quality_duplicate_sequence_rejected(client, login):
     product_id = create_production_product(client, login)
     task = _create_manual_quality_task(client, login, product_id=product_id)
     task_id = task["id"]
-    submit_inspection(client, login, quality_task_id=task_id, sequence_no=1, grade="A", quantity=10, passed=True)
+    submit_inspection(client, login, quality_task_id=task_id, sequence_no=1, grade="优级品", quantity=10, passed=True)
 
     login("quality01")
     resp = client.post(
@@ -116,7 +116,7 @@ def test_quality_duplicate_sequence_rejected(client, login):
             "quality_task_id": task_id,
             "sequence_no": 1,
             "result_text": "pytest 重复记录",
-            "grade": "A",
+            "grade": "优级品",
             "is_passed": True,
             "inspected_quantity": 10,
             "sample_consumption_qty": 0,
@@ -137,7 +137,7 @@ def test_quality_inspection_permission(client, login):
             "quality_task_id": task["id"],
             "sequence_no": 1,
             "result_text": "pytest 越权记录",
-            "grade": "A",
+            "grade": "优级品",
             "is_passed": True,
             "inspected_quantity": 10,
             "sample_consumption_qty": 0,

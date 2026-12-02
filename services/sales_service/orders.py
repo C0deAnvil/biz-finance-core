@@ -327,6 +327,7 @@ def submit_order(
     if order.status not in {"draft", "rejected"}:
         raise HTTPException(status_code=409, detail="仅草稿或已驳回订单可提交审批")
 
+    release_order_reservation(db, order=order)
     payload = _draft_payload_for_submit(order)
     payload.update_customer_address = update_customer_address
     payload.customer_address_before = customer_address_before
@@ -395,6 +396,7 @@ def update_order(order_id: int, payload: SalesOrderDraftPayload, current_user: U
     if order.status not in {"draft", "rejected"}:
         raise HTTPException(status_code=409, detail="仅草稿或已驳回订单允许修改(已提交订单请通过财务改单流程)")
 
+    release_order_reservation(db, order=order)
     before_data = {
         "customer_id": order.customer_id,
         "status": order.status,
@@ -526,6 +528,15 @@ def approve_order(order_id: int, payload: SalesApprovalRequest, current_user: Us
 
     if payload.decision == "approved":
         order.status = "pending_shipment"
+        db.flush()
+        from services.production_supply import cover_open_orders, free_quantity
+        from models import ProductionTask
+        for supply_task in db.scalars(select(ProductionTask).where(
+            ProductionTask.product_id.in_([item.product_id for item in order.items]),
+            ProductionTask.status == "factory_open",
+        ).order_by(ProductionTask.id).with_for_update()):
+            if free_quantity(db, supply_task) > 0:
+                cover_open_orders(db, supply_task, current_user)
         order.approved_by_id = current_user.id
         order.approved_at = approval_time
         order.rejection_reason = None
@@ -885,6 +896,7 @@ def complete_order(order_id: int, current_user: User, db: Session):
 
     order.status = "completed"
     order.completed_at = now_local()
+    release_order_reservation(db, order=order)
 
     queue = db.execute(select(InventoryDispatchQueue).where(InventoryDispatchQueue.sales_order_id == order.id)).scalar_one_or_none()
     if queue is not None:

@@ -118,7 +118,7 @@ def test_transfer_with_quality_routes_to_target_qc_then_inbound():
         assert any(row["stock_transfer_no"] == transfer.transfer_no for row in list_quality_tasks(current_user=inspector, db=db)["data"])
         assert not any(row["stock_transfer_no"] == transfer.transfer_no for row in list_quality_tasks(current_user=other_inspector, db=db)["data"])
         assert db.scalar(select(InventoryOperationRequest.id).where(InventoryOperationRequest.source_id == transfer_id, InventoryOperationRequest.request_category == "stock_transfer_inbound")) is None
-        create_inspection(InspectionCreate(quality_task_id=task.id, sequence_no=1, result_text="合格", grade="A", inspected_quantity=2), current_user=inspector, db=db)
+        create_inspection(InspectionCreate(quality_task_id=task.id, sequence_no=1, result_text="合格", grade="优级品", inspected_quantity=2), current_user=inspector, db=db)
         assert transfer.status == "pending_inbound"
         assert task.status == "completed"
         _complete(db, _request(db, transfer_id, "stock_transfer_inbound"), target_keeper)
@@ -146,7 +146,7 @@ def test_failed_transfer_quality_does_not_fabricate_return_stock():
         transfer_id = created["data"]["id"]
         _complete(db, _request(db, transfer_id, "stock_transfer_outbound"), keeper)
         task = db.scalar(select(QualityTask).where(QualityTask.stock_transfer_id == transfer_id))
-        create_inspection(InspectionCreate(quality_task_id=task.id, sequence_no=1, result_text="破损", grade="不合格", is_passed=False, inspected_quantity=1), current_user=inspector, db=db)
+        create_inspection(InspectionCreate(quality_task_id=task.id, sequence_no=1, result_text="破损", grade="不合格品", is_passed=False, inspected_quantity=1), current_user=inspector, db=db)
         assert db.get(StockTransfer, transfer_id).status == "quality_failed"
         assert db.scalar(select(Inventory.quantity).where(Inventory.warehouse_id == source.id)) == Decimal("4")
         assert db.scalar(select(Inventory.quantity).where(Inventory.warehouse_id == target.id)) is None

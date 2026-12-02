@@ -52,11 +52,11 @@ def _demand_related_purchase_order(db: Session, demand_id: int) -> PurchaseOrder
 
 def _demand_related_production_task(db: Session, demand_id: int) -> ProductionTask | None:
     """取该需求最近关联的生产任务(分批生产会有多个任务,同样取最新)。"""
-    return db.execute(
-        select(ProductionTask)
-        .where(ProductionTask.fulfillment_demand_id == demand_id)
-        .order_by(ProductionTask.id.desc())
-    ).scalars().first()
+    from models import ProductionSupplyAllocation
+    return db.scalars(select(ProductionTask).where(
+        (ProductionTask.fulfillment_demand_id == demand_id) |
+        ProductionTask.id.in_(select(ProductionSupplyAllocation.task_id).where(ProductionSupplyAllocation.demand_id == demand_id))
+    ).order_by(ProductionTask.id.desc())).first()
 
 
 def _purchase_order_paid_amount(db: Session, order: PurchaseOrder) -> Decimal:

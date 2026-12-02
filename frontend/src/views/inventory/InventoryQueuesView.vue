@@ -1,5 +1,6 @@
 <template>
   <div class="queue-page">
+    <FactoryBatchWork ref="batchWork" />
     <el-row :gutter="16">
       <el-col :span="12">
         <PageSection title="待置货列表" description="销售订单待确认时显示，便于库存提前置货。">
@@ -281,13 +282,20 @@
           <el-table-column prop="remaining_quantity" label="剩余待发" width="110">
             <template #default="scope">{{ formatNumber(scope.row.remaining_quantity) }}</template>
           </el-table-column>
+          <el-table-column label="置货批号 / 核对本次实发数量" min-width="290"><template #default="scope">
+            <div v-for="batch in scope.row.batch_allocations" :key="batch.batch_no || 'legacy'" style="margin:6px 0">
+              {{ batch.batch_no || '历史无批号库存' }} · 已锁 {{ batch.quantity }}
+              <el-input-number v-model="batch.take" :min="0" :max="Number(batch.quantity)" :precision="4" @change="syncShipmentTotal(scope.row)" />
+            </div><span v-if="!scope.row.batch_allocations?.length">历史置货将在发货时分配可用批次</span>
+          </template></el-table-column>
           <el-table-column label="本次发货" width="160">
             <template #default="scope">
               <el-input-number
                 v-model="scope.row.ship_quantity"
+                :disabled="Boolean(scope.row.batch_allocations?.length)"
                 :min="0"
                 :max="Number(scope.row.remaining_quantity || 0)"
-                :precision="2"
+                :precision="4"
                 style="width: 100%"
               />
             </template>
@@ -297,6 +305,10 @@
           <el-input v-model="shipmentForm.remark" type="textarea" :rows="3" placeholder="可填写分批发货、库存不足或其他特殊说明" />
         </el-form-item>
       </el-form>
+      <label style="display:block;margin:12px 0">
+        <input v-model="shipmentForm.batches_checked" type="checkbox" />
+        已核对实物批号及本次出库数量；需要换批时，先点击“更换置货批次”
+      </label>
       <el-divider content-position="left">发货照片</el-divider>
       <PhotoAttachments
         v-if="shipmentOrderId"
@@ -308,8 +320,10 @@
       />
       <div class="shipment-photo-hint">照片会同步到客户订单详情与订单全链时间轴，销售可直接查看。</div>
       <template #footer>
+        <el-button v-if="activeShipment?.queue_id" :disabled="shipmentSubmitting" @click="releasePlacement">更换置货批次</el-button>
+        <el-button v-if="activeShipment?.queue_id" :disabled="shipmentSubmitting" @click="releaseStock(activeShipment)">释放本单剩余占货</el-button>
         <el-button @click="shipmentDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="shipmentSubmitting" @click="submitShipment">确认出库并发货</el-button>
+        <el-button type="primary" :disabled="!shipmentForm.batches_checked" :loading="shipmentSubmitting" @click="submitShipment">确认出库并发货</el-button>
       </template>
     </el-dialog>
 
@@ -333,8 +347,10 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="placementDialogVisible" title="分批次置货" width="760px">
+    <el-dialog v-model="placementDialogVisible" title="按实物批次置货" width="min(1180px, 96vw)">
       <template v-if="activePlacement">
+        <el-alert type="info" :closable="false" title="按实物选择批号和数量。确认后锁定这些批次，发货时再核对实际出库数量。" />
+        <el-alert v-if="activePlacement.hold_released" type="warning" :closable="false" title="本单占货已释放，重新置货时将按当前可用库存重新锁定。" />
         <el-alert
           v-if="activePlacement.blocked_reason"
           :title="activePlacement.blocked_reason"
@@ -378,13 +394,21 @@
                 <span v-else>-</span>
               </template>
             </el-table-column>
+            <el-table-column prop="production_coverage" label="已安排在产供应" width="130" />
+            <el-table-column label="选择实际置货批次" min-width="300"><template #default="scope">
+              <div v-for="batch in scope.row.batch_choices" :key="batch.batch_no || 'legacy'" style="margin:6px 0">
+                {{ batch.batch_no || '历史无批号库存' }} · {{ batch.grade || '' }} · 可置 {{ batch.quantity }}
+                <el-input-number v-model="batch.take" :min="0" :max="Number(batch.quantity)" :precision="4" @change="syncPlacementTotal(scope.row)" />
+              </div>
+            </template></el-table-column>
             <el-table-column label="本次置货" width="140">
               <template #default="scope">
                 <el-input-number
                   v-model="scope.row.place_qty"
+                  :disabled="true"
                   :min="0"
                   :max="Math.min(scope.row.remaining_to_place, scope.row.available_quantity)"
-                  :precision="0"
+                  :precision="4"
                   size="small"
                   style="width: 110px"
                 />
@@ -400,7 +424,8 @@
       </template>
       <template #footer>
         <el-button @click="placementDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="placementSubmitting" @click="submitPlacement">确认置货</el-button>
+        <el-button v-if="activePlacement?.queue_id" :disabled="placementSubmitting" @click="releaseStock(activePlacement)">释放本单剩余占货</el-button>
+        <el-button type="primary" :loading="placementSubmitting" @click="submitPlacement">确认并锁定批次</el-button>
       </template>
     </el-dialog>
 
@@ -566,6 +591,7 @@
 </template>
 
 <script setup>
+import FactoryBatchWork from "../../components/FactoryBatchWork.vue"
 import { downloadOrderPdf, printOrderPdf } from '../../utils/printPdf'
 import 'element-plus/es/components/select/style/css'
 import 'element-plus/es/components/message/style/css'
@@ -729,7 +755,7 @@ const shipmentDialogVisible = ref(false)
 const activeShipment = ref(null)
 const detailVisible = ref(false)
 const orderDetail = ref(null)
-const shipmentForm = reactive({ items: [], remark: '' })
+const shipmentForm = reactive({ items: [], remark: '', batches_checked:false })
 const shipmentSubmitting = ref(false)
 const placementPagination = reactive({ page: 1, pageSize: 10 })
 const shipmentPagination = reactive({ page: 1, pageSize: 10 })
@@ -969,11 +995,18 @@ async function submitManualDemand() {
   }
 }
 
-function openPlacementDialog(row) {
-  activePlacement.value = row
+function syncPlacementTotal(row) { row.place_qty = Number(row.batch_choices.reduce((total,b)=>total+Number(b.take || 0),0).toFixed(4)) }
+function syncShipmentTotal(row) { shipmentForm.batches_checked=false; row.ship_quantity = Number(row.batch_allocations.reduce((total,b)=>total+Number(b.take || 0),0).toFixed(4)) }
+function pickedBatches(rows) { return (rows || []).filter(b=>Number(b.take)>0).map(b=>({batch_no:b.batch_no,quantity:String(b.take)})) }
+async function openPlacementDialog(row) {
+  const detail = await get('/api/inventory/sales-orders/'+resolveOrderId(row), {force:true})
+  activePlacement.value = {...row, hold_released:detail.inventory_hold_released}
+  placementForm.idempotency_key = operationKey()
   placementForm.items = (row.items || []).map((it) => ({
     ...it,
-    place_qty: Math.min(Number(it.remaining_to_place || 0), Number(it.available_quantity || 0)),
+    production_coverage: detail.items.find(i=>i.id===it.sales_order_item_id)?.production_coverage || 0,
+    batch_choices: (detail.items.find(i=>i.id===it.sales_order_item_id)?.batch_choices || []).map(b=>({...b,take:0})),
+    place_qty: 0,
   }))
   placementDialogVisible.value = true
 }
@@ -982,14 +1015,14 @@ async function submitPlacement() {
   if (placementSubmitting.value) return
   const items = placementForm.items
     .filter((it) => Number(it.place_qty || 0) > 0)
-    .map((it) => ({ sales_order_item_id: it.sales_order_item_id, placed_quantity: Number(it.place_qty || 0) }))
+    .map((it) => ({ sales_order_item_id: it.sales_order_item_id, placed_quantity: Number(it.place_qty || 0), batches:pickedBatches(it.batch_choices) }))
   if (!items.length) {
     ElMessage.warning('请填写本次置货数量')
     return
   }
   placementSubmitting.value = true
   try {
-    const resp = await post(`/api/inventory/queues/${activePlacement.value.queue_id}/placement`, { action: 'placed', items })
+    const resp = await post(`/api/inventory/queues/${activePlacement.value.queue_id}/placement`, { action: 'placed', items, idempotency_key: placementForm.idempotency_key })
     ElMessage.success('置货成功')
     placementDialogVisible.value = false
     await load()
@@ -1134,10 +1167,8 @@ async function submitDemandConfirm() {
   }
 }
 
-async function markPlacement(row) {
-  await post(`/api/inventory/queues/${row.queue_id}/placement`, { action: 'placed' })
-  ElMessage.success('已标记为已置货')
-  await load()
+function operationKey() {
+  return globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
 }
 
 
@@ -1204,12 +1235,15 @@ async function openShipmentDialog(row) {
     shipmentForm.items = buildShipmentItems({
       items: (detail.items || []).map((item) => ({
         ...item,
+        batch_allocations: (item.batch_allocations || []).map(b=>({...b,take:Number(b.quantity)})),
         sales_order_item_id: item.id,
         ordered_quantity: item.quantity,
         remaining_quantity: item.remaining_shipment_quantity,
         ship_quantity: item.remaining_shipment_quantity
       }))
     })
+    shipmentForm.batches_checked = false
+    shipmentForm.idempotency_key = operationKey()
     shipmentForm.remark = ''
     if (!shipmentForm.items.length) {
       ElMessage.warning('当前客户订单没有可发货明细，请刷新后重试')
@@ -1220,12 +1254,36 @@ async function openShipmentDialog(row) {
   }
 }
 
+async function releaseStock(row) {
+  try {
+    const {value} = await ElMessageBox.prompt('将释放本单未发货的产品、包装、批次及预计供应占用，其他订单可使用释放的余量。请填写释放原因。', '释放本单剩余占货', {
+      inputValidator: value => Boolean(value?.trim()) || '请填写释放原因'
+    })
+    await post('/api/inventory/queues/'+row.queue_id+'/release-placement', {release_stock:true,reason:value.trim()})
+    placementDialogVisible.value = false
+    shipmentDialogVisible.value = false
+    ElMessage.success('剩余占货已释放，已发货记录保留')
+    await load()
+  } catch (error) { if (error?.message) ElMessage.error(error.message) }
+}
+
+async function releasePlacement() {
+  try {
+    await ElMessageBox.confirm('更换批次将保留本单的产品占用，释放原批号锁定。请退回原备货后重新选择实际批次。', '撤回置货')
+    await post('/api/inventory/queues/'+activeShipment.value.queue_id+'/release-placement', {})
+    shipmentDialogVisible.value = false
+    await load()
+  } catch (error) { if (error?.message) ElMessage.error(error.message) }
+}
+
 async function submitShipment() {
+  if (!shipmentForm.batches_checked) return ElMessage.warning("请先核对实物批号和本次出库数量")
   if (!activeShipment.value || shipmentSubmitting.value) return
   const items = shipmentForm.items
     .filter((item) => Number(item.ship_quantity || 0) > 0)
     .map((item) => ({
       sales_order_item_id: item.sales_order_item_id,
+      batches: pickedBatches(item.batch_allocations),
       shipped_quantity: Number(item.ship_quantity || 0)
     }))
   if (!items.length) {
@@ -1248,6 +1306,7 @@ async function doShipment(targetUrl, items, force) {
   try {
     await post(targetUrl, {
       items,
+      idempotency_key: shipmentForm.idempotency_key,
       remark: shipmentForm.remark,
       force
     })

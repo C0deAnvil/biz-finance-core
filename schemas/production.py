@@ -2,12 +2,22 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class BOMItemInput(BaseModel):
     material_id: int
-    standard_quantity: Decimal = Field(..., gt=0)
+    standard_quantity: Decimal = Field(..., gt=0, decimal_places=4)
+    min_quantity: Decimal | None = Field(None, ge=0, decimal_places=4)
+    max_quantity: Decimal | None = Field(None, gt=0, decimal_places=4)
+
+    @model_validator(mode="after")
+    def validate_range(self):
+        if self.min_quantity is not None and self.min_quantity > self.standard_quantity:
+            raise ValueError("最低单耗不能高于标准单耗")
+        if self.max_quantity is not None and self.max_quantity < self.standard_quantity:
+            raise ValueError("最高单耗不能低于标准单耗")
+        return self
 
 
 class BOMCreate(BaseModel):
@@ -16,6 +26,13 @@ class BOMCreate(BaseModel):
     version_no: str = "v1"
     notes: str | None = None
     items: list[BOMItemInput]
+
+
+    @model_validator(mode="after")
+    def unique_materials(self):
+        if len({item.material_id for item in self.items}) != len(self.items):
+            raise ValueError("同一原料请合并为一条 BOM 明细")
+        return self
 
 
 class MaterialUsageInput(BaseModel):
@@ -31,11 +48,15 @@ class RawMaterialDemandInput(BaseModel):
 
 
 class ProductionTaskCreate(BaseModel):
+    demand_ids: list[int] = Field(default_factory=list)
+    worker_id: int | None = None
+    workshop: str | None = Field(None, max_length=100)
+    packaging_config_id: int | None = None
     source_type: str = "manual"
     sales_order_id: int | None = None
     fulfillment_demand_id: int | None = None
     product_id: int
-    planned_quantity: Decimal = Field(..., ge=0)
+    planned_quantity: Decimal = Field(..., gt=0, decimal_places=4)
     fluctuation_ratio: Decimal = 0
     notes: str | None = None
     warehouse_id: int | None = None
@@ -61,6 +82,14 @@ class ProductionPlanCreate(BaseModel):
     line_name: str | None = Field(default=None, max_length=100)
     scheduling_note: str | None = None
     detail_json: dict = Field(default_factory=dict)
+
+
+class PlanTaskSettings(BaseModel):
+    worker_id: int | None = None
+    planned_quantity: Decimal | None = Field(None, gt=0, decimal_places=4)
+    workshop: str | None = Field(None, max_length=100)
+    packaging_config_id: int | None = None
+    notes: str | None = None
 
 
 class ProductionPlanUpdate(BaseModel):

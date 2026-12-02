@@ -70,9 +70,10 @@
           </template>
           <template #default="scope">{{ formatNumber(Number(scope.row.in_transit || 0) + Number(scope.row.purchase_in_transit || 0)) }}</template>
         </el-table-column>
+        <el-table-column label="在产预计 / 已分配" width="160"><template #default="scope">{{ formatNumber(scope.row.production_in_transit || 0) }} / {{ formatNumber(scope.row.production_allocated || 0) }}</template></el-table-column>
         <el-table-column prop="expected_available_quantity" label="补货可用量" width="120">
           <template #header>
-            <el-tooltip content="实有 + 在途 − 已占用。决定还需不需要补货；与可置货量口径不同，不可混用" placement="top"><span>补货可用量</span></el-tooltip>
+            <el-tooltip content="实有 − 实物占用 + 在途 + 未分配的在产预计量，用于补货判断。" placement="top"><span>补货可用量</span></el-tooltip>
           </template>
           <template #default="scope">
             <!-- 原先写 expected_available_quantity ?? available_quantity:两者口径不同
@@ -95,9 +96,11 @@
           </template>
         </el-table-column>
         <el-table-column prop="updated_at" label="更新时间" min-width="170"><template #default="scope">{{ formatDateTime(scope.row.updated_at) }}</template></el-table-column>
-        <el-table-column label="操作" :width="canAdjustCost ? 170 : 120" fixed="right">
+        <el-table-column label="操作" width="330" fixed="right">
           <template #default="scope">
             <el-button size="small" text type="primary" @click="openTransactions(scope.row)">查看流水</el-button>
+            <el-button v-if="scope.row.id > 0" size="small" text type="primary" @click="openBatches(scope.row)">批次明细</el-button>
+            <el-button v-if="canAuditReservations && scope.row.id > 0 && scope.row.item_type === 'product'" size="small" text type="primary" @click="openReservations(scope.row)">占货明细</el-button>
             <el-button v-if="canAdjustCost && scope.row.id > 0" size="small" text type="warning" @click="openCostAdjustment(scope.row)">成本调整</el-button>
           </template>
         </el-table-column>
@@ -128,6 +131,47 @@
       </el-table>
     </PageSection>
 
+    <el-dialog v-model="reservationsVisible" title="产品占货核对" width="960px">
+      <template v-if="reservationDetail">
+        <p>库存记录占用 {{ reservationDetail.stock_reserved }} · 有效销售单占用 {{ reservationDetail.expected_reserved }} · 差额 {{ reservationDetail.difference }}</p>
+        <el-alert type="info" :closable="false" title="批次锁定包含在订单产品占用中。更换批次保留订单占用；释放本单剩余占货会释放产品、包装和批次。" />
+        <el-table :data="reservationDetail.orders">
+          <el-table-column prop="order_no" label="销售单号" min-width="170" />
+          <el-table-column prop="status" label="状态"><template #default="scope">{{ reservationStatus(scope.row.status) }}</template></el-table-column>
+          <el-table-column prop="reserved" label="记录占用" />
+          <el-table-column prop="effective" label="有效占用" />
+          <el-table-column prop="batch_held" label="其中批次锁定" />
+          <el-table-column prop="shipped" label="已发货" />
+        </el-table>
+        <el-input v-model.trim="reservationReason" type="textarea" placeholder="如需核对修正历史遗留占货，请填写核对原因。系统将保留操作记录。" />
+      </template>
+      <template #footer><el-button @click="reservationsVisible=false">关闭</el-button><el-button :loading="reservationBusy" :disabled="reservationReason.length < 3" @click="reconcileReservations">按有效单据核对占货</el-button></template>
+    </el-dialog>
+    <el-dialog v-model="batchesVisible" title="库存批次明细" width="800px">
+      <template v-if="batchDetail">
+        <p>计量单位 {{ batchDetail.unit }}</p>
+        <el-alert v-if="Number(batchDetail.batch_difference) < 0" type="error" :closable="false" title="历史批次合计超过实有库存，请核对历史出入库和盘点记录。" />
+        <p>正式入库总量 {{ batchDetail.quantity }} · 已占用 {{ batchDetail.reserved }} · 历史未分批数量 {{ batchDetail.unbatched_quantity }}</p>
+        <el-table :data="batchDetail.batches">
+          <el-table-column prop="batch_no" label="批号" min-width="180" />
+          <el-table-column prop="grade" label="质量等级" />
+          <el-table-column prop="quantity" label="在库数量" />
+          <el-table-column prop="reserved" label="批次锁定" />
+          <el-table-column prop="available" label="批次可用" />
+          <el-table-column prop="location" label="最近上架位置" />
+        </el-table>
+        <template v-if="batchDetail.staging?.length">
+          <p>待检、待上架及隔离中的生产批次</p>
+          <el-table :data="batchDetail.staging">
+            <el-table-column prop="batch_no" label="批号" min-width="180" />
+            <el-table-column prop="status" label="状态" />
+            <el-table-column prop="grade" label="等级" />
+            <el-table-column prop="quantity" label="实存数量" />
+            <el-table-column prop="location" label="位置" />
+          </el-table>
+        </template>
+      </template>
+    </el-dialog>
     <el-dialog v-model="sampleReceiveVisible" title="供应商样品接收与初筛" width="620px">
       <p v-if="activeSample">{{ activeSample.supplier_name }} · {{ activeSample.item_name }} · {{ activeSample.warehouse_name }}</p>
       <el-form :model="sampleReceiveForm" label-width="105px">
@@ -502,6 +546,35 @@ const transactionLedgerRows = ref([])
 const transactionTotal = ref(0)
 const operationRequests = ref([])
 const pendingSamples = ref([])
+const reservationsVisible=ref(false)
+const reservationDetail=ref(null)
+const reservationReason=ref('')
+const reservationBusy=ref(false)
+const reservationStockId=ref(null)
+const canAuditReservations=computed(()=>auth.isRole('inventory') || auth.user?.role_code==='system_admin')
+function reservationStatus(status){return ({draft:'草稿',rejected:'已驳回',cancelled:'已取消',completed:'已完成',shipped:'已发货',pending_shipment:'待发货',pending_approval:'待审批'})[status] || status}
+async function openReservations(row){
+  reservationStockId.value=row.id
+  reservationReason.value=''
+  reservationDetail.value=await get('/api/inventory/stocks/'+row.id+'/reservations',{force:true})
+  reservationsVisible.value=true
+}
+async function reconcileReservations(){
+  if(reservationBusy.value)return
+  reservationBusy.value=true
+  try{
+    reservationDetail.value=await post('/api/inventory/stocks/'+reservationStockId.value+'/reservations/reconcile',{reason:reservationReason.value})
+    reservationReason.value=''
+    await load()
+    ElMessage.success('占货核对完成')
+  }catch(error){ElMessage.error(error.message)}finally{reservationBusy.value=false}
+}
+const batchesVisible = ref(false)
+const batchDetail = ref(null)
+async function openBatches(row) {
+  batchDetail.value = await get('/api/inventory/stocks/'+row.id+'/batches', {force:true})
+  batchesVisible.value = true
+}
 const sampleReceiveVisible = ref(false)
 const sampleReceiveSubmitting = ref(false)
 const activeSample = ref(null)

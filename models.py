@@ -988,10 +988,23 @@ class SalesOrderItem(TimestampMixin, Base):
     reserved_quantity = Column(Numeric(18, 4), nullable=False, default=0, server_default=text("0"))
     packaging_reserved_quantity = Column(Numeric(18, 4), nullable=False, default=0, server_default=text("0"))
     packaging_shipped_quantity = Column(Numeric(18, 4), nullable=False, default=0, server_default=text("0"))
+    batch_allocations = relationship("SalesBatchAllocation", cascade="all, delete-orphan")
 
     sales_order = relationship("SalesOrder", back_populates="items")
     product = relationship("Product")
     packaging_config = relationship("PackagingConfig")
+
+
+class SalesBatchAllocation(TimestampMixin, Base):
+    __tablename__ = "sales_batch_allocations"
+
+    id = Column(Integer, primary_key=True)
+    sales_order_item_id = Column(Integer, ForeignKey("sales_order_items.id"), nullable=False, index=True)
+    warehouse_id = Column(Integer, ForeignKey("warehouses.id"), nullable=False)
+    batch_no = Column(String(80), nullable=True)
+    quantity = Column(Numeric(18, 4), nullable=False)
+    shipped_quantity = Column(Numeric(18, 4), nullable=False, default=0)
+    released = Column(Boolean, nullable=False, default=False)
 
 
 class SalesOrderApproval(TimestampMixin, Base):
@@ -1247,6 +1260,17 @@ class FulfillmentDemand(TimestampMixin, Base):
     assigned_user = relationship("User", foreign_keys=[assigned_user_id])
     processed_by = relationship("User", foreign_keys=[processed_by_id])
     created_by = relationship("User", foreign_keys=[created_by_id])
+
+
+class ProductionSupplyAllocation(TimestampMixin, Base):
+    __tablename__ = "production_supply_allocations"
+    __table_args__ = (UniqueConstraint("task_id", "demand_id", name="uq_production_supply_demand"),)
+
+    id = Column(Integer, primary_key=True)
+    task_id = Column(Integer, ForeignKey("production_tasks.id"), nullable=False, index=True)
+    demand_id = Column(Integer, ForeignKey("fulfillment_demands.id"), nullable=False, index=True)
+    quantity = Column(Numeric(18, 4), nullable=False)
+    received_quantity = Column(Numeric(18, 4), nullable=False, default=0)
 
 
 class MaterialReplenishmentDemand(TimestampMixin, Base):
@@ -1505,6 +1529,9 @@ class BOMItem(TimestampMixin, Base):
     material_id = Column(Integer, ForeignKey("materials.id"), nullable=False)
     standard_quantity = Column(Numeric(18, 4), nullable=False)
 
+    min_quantity = Column(Numeric(18, 4), nullable=True)
+    max_quantity = Column(Numeric(18, 4), nullable=True)
+
     bom = relationship("BOM", back_populates="items")
     material = relationship("Material")
 
@@ -1580,6 +1607,50 @@ class ProductionMaterialUsage(TimestampMixin, Base):
     material = relationship("Material")
 
 
+class FactoryMaterialTicket(TimestampMixin, Base):
+    __tablename__ = "factory_material_tickets"
+
+    id = Column(Integer, primary_key=True)
+    task_id = Column(Integer, ForeignKey("production_tasks.id"), nullable=False, index=True)
+    material_id = Column(Integer, ForeignKey("materials.id"), nullable=False)
+    kind = Column(String(12), nullable=False)
+    source_id = Column(Integer, ForeignKey("factory_material_tickets.id"))
+    status = Column(String(20), nullable=False)
+    requested = Column(Numeric(18, 4), nullable=False)
+    actual = Column(Numeric(18, 4), nullable=False, default=0)
+    consumed = Column(Numeric(18, 4), nullable=False, default=0)
+    unit_cost = Column(Numeric(20, 8), nullable=False, default=0)
+    batch_no = Column(String(80))
+    applicant_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    reviewer_id = Column(Integer, ForeignKey("users.id"))
+    keeper_id = Column(Integer, ForeignKey("users.id"))
+    attachment_id = Column(Integer, ForeignKey("attachments.id"))
+    note = Column(Text)
+
+
+class FactoryLot(TimestampMixin, Base):
+    __tablename__ = "factory_lots"
+
+    id = Column(Integer, primary_key=True)
+    task_id = Column(Integer, ForeignKey("production_tasks.id"), nullable=False, index=True)
+    parent_lot_id = Column(Integer, ForeignKey("factory_lots.id"))
+    batch_no = Column(String(80), nullable=False, unique=True)
+    quality_task_id = Column(Integer, ForeignKey("quality_tasks.id"), nullable=False, unique=True)
+    receipt_attachment_id = Column(Integer, ForeignKey("attachments.id"), nullable=False)
+    received_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    quantity = Column(Numeric(18, 4), nullable=False)
+    sample_quantity = Column(Numeric(18, 4), nullable=False, default=0)
+    material_cost = Column(Numeric(20, 4), nullable=False)
+    sources = Column(JSON, nullable=False)
+    status = Column(String(24), nullable=False)
+    grade = Column(String(30))
+    location = Column(String(120), nullable=False)
+    staging_location = Column(String(120), nullable=False)
+    moved_by = Column(Integer, ForeignKey("users.id"))
+    moved_at = Column(DateTime)
+    disposition = Column(Text)
+
+
 class ProductionPlan(TimestampMixin, Base):
     __tablename__ = "production_plans"
 
@@ -1618,6 +1689,7 @@ class ProductionPlan(TimestampMixin, Base):
 class ProductionPlanRun(TimestampMixin, Base):
     """日常生产计划每日生成任务的执行记录，防止同一天重复排产。"""
     __tablename__ = "production_plan_runs"
+    __table_args__ = (UniqueConstraint("production_plan_id", "run_date", name="uq_production_plan_runs_plan_date"),)
 
     id = Column(Integer, primary_key=True)
     production_plan_id = Column(Integer, ForeignKey("production_plans.id"), nullable=False)

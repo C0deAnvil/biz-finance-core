@@ -26,6 +26,8 @@ from models import (
 
 
 STATUS_LABELS = {
+    "factory_open": "生产中",
+    "factory_review": "结案待审批",
     "pending_material_outbound": "待领料出库",
     "draft": "草稿",
     "pending": "待处理",

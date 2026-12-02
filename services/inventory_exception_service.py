@@ -192,6 +192,10 @@ def approve_inventory_exception(record_id: int, note: str | None, current_user: 
                 release = min(Decimal(item.quantity or 0), Decimal(item.sales_order_item.packaging_reserved_quantity or 0))
                 item.sales_order_item.packaging_reserved_quantity = Decimal(item.sales_order_item.packaging_reserved_quantity or 0) - release
             inventory.reserved_quantity = max(Decimal(inventory.reserved_quantity or 0) - release, Decimal("0"))
+            if item.item_type == "product":
+                from services.sales_batches import trim_to_order_reservation
+                db.flush()
+                trim_to_order_reservation(db, item.sales_order_item, row.warehouse_id)
         apply_inventory_change(
             db,
             warehouse_id=row.warehouse_id,

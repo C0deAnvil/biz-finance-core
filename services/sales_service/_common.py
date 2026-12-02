@@ -17,6 +17,7 @@ from models import (
     FulfillmentDemand,
     PackagingConfig,
     Product,
+    ProductionTask,
     ReceivableRecord,
     RefundRecord,
     Role,
@@ -361,9 +362,11 @@ def _create_dispatch_queue(db: Session, sales_order_id: int) -> None:
 
 def _lock_finished_inventory_map(db: Session, *, order: SalesOrder) -> dict[int, Inventory]:
     """按产品加行级锁取出成品仓库存行,防止并发占用导致超卖。"""
-    warehouse = _finished_warehouse(db)
+    db.flush()
+    queue = db.scalar(select(InventoryDispatchQueue).where(InventoryDispatchQueue.sales_order_id == order.id))
+    warehouse = db.get(Warehouse, queue.warehouse_id) if queue and queue.warehouse_id else _finished_warehouse(db)
     product_ids = [item.product_id for item in order.items] or [-1]
-    return {
+    inventory_map = {
         row.product_id: row
         for row in db.execute(
             select(Inventory)
@@ -372,9 +375,14 @@ def _lock_finished_inventory_map(db: Session, *, order: SalesOrder) -> dict[int,
                 Inventory.product_id.in_(product_ids),
                 Inventory.material_id.is_(None),
             )
-            .with_for_update()
+            .with_for_update().execution_options(populate_existing=True)
         ).scalars().all()
     }
+    from sqlalchemy import inspect
+    for item in order.items:
+        if inspect(item).persistent:
+            db.refresh(item, attribute_names=["reserved_quantity", "packaging_reserved_quantity", "placed_quantity"], with_for_update=True)
+    return inventory_map
 
 
 def occupy_inventory_for_order(db: Session, *, order: SalesOrder) -> dict[int, Decimal]:
@@ -389,6 +397,7 @@ def occupy_inventory_for_order(db: Session, *, order: SalesOrder) -> dict[int, D
 
     返回各明细本次新增的占用量。
     """
+    order.ext_json = {**(order.ext_json or {}), "inventory_hold_released": False}
     inventory_map = _lock_finished_inventory_map(db, order=order)
     occupied_map: dict[int, Decimal] = {}
     for item in order.items:
@@ -415,6 +424,16 @@ def release_order_reservation(db: Session, *, order: SalesOrder) -> Decimal:
     以明细记录的占用量为准逐笔退还,并归零,保证可重复调用。
     """
     inventory_map = _lock_finished_inventory_map(db, order=order)
+    queue = db.scalar(select(InventoryDispatchQueue).where(InventoryDispatchQueue.sales_order_id == order.id))
+    warehouse_id = queue.warehouse_id if queue and queue.warehouse_id else _finished_warehouse(db).id
+    for demand in db.scalars(select(FulfillmentDemand).where(
+        FulfillmentDemand.sales_order_id == order.id, FulfillmentDemand.fulfillment_mode == "production",
+        FulfillmentDemand.status != "cancelled",
+    ).with_for_update()):
+        demand.status = "cancelled"
+        demand.cancel_reason = "来源销售单释放或重建，释放尚未兑现的预计供应"
+    from services.sales_batches import release as release_batches
+    release_batches(db, order)
     released_total = Decimal("0")
     for item in order.items:
         reserved = Decimal(item.reserved_quantity or 0)
@@ -434,7 +453,7 @@ def release_order_reservation(db: Session, *, order: SalesOrder) -> Decimal:
             packaging_inventory = db.execute(
                 select(Inventory)
                 .where(
-                    Inventory.warehouse_id == _finished_warehouse(db).id,
+                    Inventory.warehouse_id == warehouse_id,
                     Inventory.product_id.is_(None),
                     Inventory.material_id.is_(None),
                     Inventory.packaging_config_id == packaging.id,
@@ -500,6 +519,14 @@ def _route_order_to_inventory_shipment(db: Session, *, order: SalesOrder, curren
         queue.warehouse_id = _finished_warehouse(db).id
     # 放行即占用成品库存;缺口不自动生成补货需求,由库管置货时按需创建
     occupy_inventory_for_order(db, order=order)
+    db.flush()
+    from services.production_supply import cover_open_orders, free_quantity
+    for task in db.scalars(select(ProductionTask).where(
+        ProductionTask.product_id.in_([item.product_id for item in order.items]),
+        ProductionTask.status == "factory_open",
+    ).order_by(ProductionTask.id).with_for_update()):
+        if free_quantity(db, task) > 0:
+            cover_open_orders(db, task, current_user)
     if queue.placement_status != "hidden":
         queue.placement_status = "pending"
         queue.shipment_status = "waiting_approval"
@@ -651,6 +678,9 @@ def _create_fulfillment_demands(
             .order_by(FulfillmentDemand.id.desc())
         ).scalars().first()
         if existing_demand is not None:
+            if existing_demand.fulfillment_mode == "production":
+                from services.production_supply import cover_from_existing
+                cover_from_existing(db, existing_demand)
             if existing_demand.status == "pending":
                 # 尚未开始处理(无处理备注)的需求可直接改量;此时原始需求量同步更新,
                 # 已开始分批处理的需求不覆盖,避免把已补货进度算乱。
@@ -674,7 +704,7 @@ def _create_fulfillment_demands(
                     "product_name": product.name,
                     "fulfillment_mode": existing_demand.fulfillment_mode,
                     "fulfillment_mode_label": "采购" if existing_demand.fulfillment_mode == "trade" else "生产",
-                    "shortage_quantity": float(existing_demand.shortage_quantity or shortage_quantity),
+                    "shortage_quantity": float(existing_demand.shortage_quantity or 0),
                     # 复用了已存在的未完成需求(去重),不是新建。
                     # 调用方据此区分提示文案:否则重复点"提补货需求"也报
                     # "已提 N 条",库管分不清到底提没提。
@@ -690,6 +720,9 @@ def _create_fulfillment_demands(
             shortage_quantity=shortage_quantity,
             current_user=current_user,
         )
+        if demand is not None and demand.fulfillment_mode == "production":
+            from services.production_supply import cover_from_existing
+            cover_from_existing(db, demand)
         if demand is not None:
             # 此处只创建成品生产需求，原料补货在生产页面单独确认。
             created_demands.append(
@@ -700,7 +733,8 @@ def _create_fulfillment_demands(
                     "product_name": product.name,
                     "fulfillment_mode": demand.fulfillment_mode,
                     "fulfillment_mode_label": "采购" if demand.fulfillment_mode == "trade" else "生产",
-                    "shortage_quantity": float(shortage_quantity),
+                    "shortage_quantity": float(demand.shortage_quantity),
+                    "planned_quantity": float(demand.fulfilled_quantity),
                     "reused": False,
                 }
             )

@@ -38,7 +38,7 @@ from models import (
     WarehouseScanEvent,
 )
 from responses import api_response
-from schemas.sales import PlacementActionRequest, PlacementItemInput, SalesShipmentItemInput, SalesShipmentRequest
+from schemas.sales import PlacementActionRequest, PlacementItemInput, SalesShipmentItemInput, SalesShipmentRequest, SalesBatchInput
 from services.core import next_business_no
 from services.display import status_label
 from services.organization import warehouse_in_scope
@@ -66,9 +66,11 @@ class ScanRequest(BaseModel):
 
 class ConfirmScanRequest(ScanRequest):
     idempotency_key: str = Field(..., min_length=8, max_length=80)
+    batches_by_item: dict[int, list[SalesBatchInput]] = Field(default_factory=dict)
 
 
 class ShipmentConfirmRequest(ConfirmScanRequest):
+    batch_by_item: dict[int, str] = Field(default_factory=dict)
     proof_id: int
 
 
@@ -402,8 +404,16 @@ def resolve_scan(
         reason = _shipment_reason(db, order, queue)
         allowed = completed or reason is None
         message = "该订单已经完成发货" if completed else (reason or "请拍摄并上传发货凭证后再次扫描发货码")
+    from services.sales_batches import scan_plan
+    batch_plan = []
+    if allowed and not completed:
+        try:
+            batch_plan = scan_plan(db, order, queue.warehouse_id, action)
+        except HTTPException as exc:
+            allowed, message = False, str(exc.detail)
     return api_response(data={
         "action": action,
+        "batch_plan": batch_plan,
         "allowed": allowed,
         "completed": completed,
         "message": message,
@@ -443,11 +453,14 @@ def confirm_placement(
     items = [
         PlacementItemInput(
             sales_order_item_id=item.id,
+            batches=payload.batches_by_item.get(item.id, []),
             placed_quantity=max(Decimal(item.quantity or 0) - Decimal(item.placed_quantity or 0) - Decimal(item.shipped_quantity or 0), Decimal("0")),
         )
         for item in order.items
         if Decimal(item.quantity or 0) > Decimal(item.placed_quantity or 0) + Decimal(item.shipped_quantity or 0)
     ]
+    if any(not item.batches for item in items):
+        return _failure(db, device=device, request=request, queue=queue, action="placement", key=payload.idempotency_key, barcode=payload.barcode, message="请使用新版扫码端核对并确认实际置货批次")
     event = _event_row(
         device=device, request=request, queue=queue, action="placement", key=payload.idempotency_key,
         barcode=payload.barcode, result="success", message=f"订单 {order.order_no} 已整单置货",
@@ -603,11 +616,15 @@ def confirm_shipment(
     items = [
         SalesShipmentItemInput(
             sales_order_item_id=item.id,
+            batches=payload.batches_by_item.get(item.id, []),
+            batch_no=payload.batch_by_item.get(item.id),
             shipped_quantity=max(Decimal(item.quantity or 0) - Decimal(item.shipped_quantity or 0), Decimal("0")),
         )
         for item in order.items
         if Decimal(item.quantity or 0) > Decimal(item.shipped_quantity or 0)
     ]
+    if any(not item.batches for item in items):
+        return _failure(db, device=device, request=request, queue=queue, action="shipment", key=payload.idempotency_key, barcode=payload.barcode, message="请使用新版扫码端核对并确认实际发货批次")
     proof.used_at = now
     batch = SalesShipmentBatch(
         batch_no=next_business_no(db, "FH"),

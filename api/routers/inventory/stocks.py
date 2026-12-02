@@ -69,9 +69,80 @@ from api.routers.inventory._common import _apply_stock_take_submission, _assigne
 router = APIRouter(prefix="/inventory", tags=["inventory"])
 
 
+@router.get("/stocks/{stock_id}/batches")
+def stock_batches(stock_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from models import FactoryLot, InventoryBatch
+    from services.sales_batches import reserved
+    stock = db.get(Inventory, stock_id)
+    if stock is None:
+        raise HTTPException(404, "库存记录不存在")
+    if not warehouse_in_scope(db, current_user, stock.warehouse_id):
+        raise HTTPException(403, "无权查看该仓库")
+    batches = db.scalars(select(InventoryBatch).where(
+        InventoryBatch.warehouse_id == stock.warehouse_id,
+        InventoryBatch.product_id == stock.product_id,
+        InventoryBatch.material_id == stock.material_id,
+        InventoryBatch.packaging_config_id == stock.packaging_config_id,
+        InventoryBatch.quantity > 0,
+    ).order_by(InventoryBatch.batch_no)).all()
+    result = []
+    for batch in batches:
+        lot = db.scalar(select(FactoryLot).where(FactoryLot.batch_no == batch.batch_no)) if stock.product_id else None
+        held = reserved(db, stock.warehouse_id, stock.product_id, batch.batch_no) if stock.product_id else Decimal(0)
+        result.append(dict(batch_no=batch.batch_no, quantity=batch.quantity, reserved=held,
+                           available=max(batch.quantity-held, Decimal(0)), grade=batch.quality_grade,
+                           location=lot.location if lot and lot.moved_by and db.get(ProductionTask, lot.task_id).warehouse_id == stock.warehouse_id else None))
+    unbatched = stock.quantity - sum((b.quantity for b in batches), Decimal(0))
+    staging = []
+    if stock.product_id:
+        pending = db.scalars(select(FactoryLot).join(ProductionTask, ProductionTask.id == FactoryLot.task_id).where(
+            ProductionTask.product_id == stock.product_id, ProductionTask.warehouse_id == stock.warehouse_id,
+            FactoryLot.status.in_(["testing", "putaway", "isolate", "isolated", "reworking"]),
+        )).all()
+        labels = {"testing": "待检", "putaway": "合格待上架", "isolate": "待隔离", "isolated": "不合格区", "reworking": "待返工"}
+        staging = [dict(batch_no=lot.batch_no, quantity=lot.quantity-lot.sample_quantity,
+                        status=labels[lot.status], grade=lot.grade, location=lot.location) for lot in pending]
+    return api_response(data=dict(quantity=stock.quantity, reserved=stock.reserved_quantity,
+                                  unit=stock.product.unit if stock.product else stock.material.unit if stock.material else "个",
+                                  unbatched_quantity=max(unbatched, Decimal(0)), batch_difference=min(unbatched, Decimal(0)),
+                                  batches=result, staging=staging))
+
+
 class InventoryCostAdjustmentPayload(BaseModel):
     unit_cost: Decimal = Field(gt=0, max_digits=20, decimal_places=8)
     reason: str = Field(min_length=3, max_length=500)
+
+
+class ReservationReconcileRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+def reservation_stock(db, current_user, stock_id):
+    stock = db.scalar(select(Inventory).where(Inventory.id == stock_id).with_for_update())
+    if stock is None or not stock.product_id:
+        raise HTTPException(404, "产品库存记录不存在")
+    if not warehouse_in_scope(db, current_user, stock.warehouse_id):
+        raise HTTPException(403, "无权操作该仓库")
+    return stock
+
+
+@router.get("/stocks/{stock_id}/reservations")
+def reservation_detail(stock_id: int, current_user: User = Depends(require_roles("inventory", "system_admin")), db: Session = Depends(get_db)):
+    from services.reservation_audit import report
+    return api_response(data=report(db, reservation_stock(db, current_user, stock_id)))
+
+
+@router.post("/stocks/{stock_id}/reservations/reconcile")
+def reconcile_reservations(stock_id: int, payload: ReservationReconcileRequest,
+                           current_user: User = Depends(require_roles("inventory", "system_admin")), db: Session = Depends(get_db)):
+    from services.reservation_audit import report, reconcile
+    stock = reservation_stock(db, current_user, stock_id)
+    before = report(db, stock)
+    after = reconcile(db, stock)
+    write_operation_log(db, user_id=current_user.id, module="inventory", action="reconcile_sales_reservations",
+                        content=payload.reason, before_data=before, after_data=after)
+    db.commit()
+    return api_response(data=after, msg="已按有效销售单核对占货")
 
 
 @router.get("/stocks/{stock_id}/cost-adjustments")
@@ -280,6 +351,14 @@ def list_stocks(
             )
             for row in rows
         ] + synthetic_rows
+    from services.production_supply import summary as production_summary
+    expected_production = production_summary(db)
+    for item in items:
+        production = expected_production.get((item["warehouse_id"], item["item_id"])) if item["item_type"] == "product" else None
+        item["production_in_transit"] = float(production["expected"]) if production else 0
+        item["production_allocated"] = float(production["allocated"]) if production else 0
+        if production:
+            item["expected_available_quantity"] += float(production["free"])
     if page is not None:
         items = items[:page_size]
         return api_response(data={"items": items, "pagination": {"page": page, "page_size": page_size, "total": total or len(items)}})

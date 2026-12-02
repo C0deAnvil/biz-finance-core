@@ -47,6 +47,7 @@ from schemas.production import (
     MaterialUsageInput,
     ProductionPlanCreate,
     ProductionPlanUpdate,
+    PlanTaskSettings,
     ProductionInboundRequest,
     ProductionCompleteRequest,
     ProductionTaskCancelRequest,
@@ -187,6 +188,11 @@ def _batch_demand_progress_map(db: Session, demand_ids: list[int]) -> dict[int, 
             select(ProductionTask).where(ProductionTask.fulfillment_demand_id.in_(demand_ids))
         ).scalars().all()
     }
+    from models import ProductionSupplyAllocation
+    for link, linked_task in db.execute(select(ProductionSupplyAllocation, ProductionTask).join(
+        ProductionTask, ProductionTask.id == ProductionSupplyAllocation.task_id,
+    ).where(ProductionSupplyAllocation.demand_id.in_(demand_ids)).order_by(ProductionTask.id)):
+        task_map[link.demand_id] = linked_task
     po_ids = [po.id for po in po_map.values()]
     paid_map: dict[int, Decimal] = {}
     if po_ids:
@@ -372,6 +378,7 @@ def list_boms(current_user: User = Depends(get_current_user), db: Session = Depe
                         "material_id": item.material_id,
                         "material_name": item.material.name,
                         "standard_quantity": float(item.standard_quantity),
+                        "min_quantity": item.min_quantity, "max_quantity": item.max_quantity,
                     }
                     for item in row.items
                 ],
@@ -414,7 +421,7 @@ def create_bom(
         material = db.execute(select(Material).where(Material.id == item_payload.material_id)).scalar_one_or_none()
         if material is None:
             raise HTTPException(status_code=404, detail="原料不存在")
-        db.add(BOMItem(bom_id=bom.id, material_id=item_payload.material_id, standard_quantity=item_payload.standard_quantity))
+        db.add(BOMItem(bom_id=bom.id, material_id=item_payload.material_id, standard_quantity=item_payload.standard_quantity, min_quantity=item_payload.min_quantity, max_quantity=item_payload.max_quantity))
     db.commit()
     return api_response(data={"id": bom.id})
 
@@ -460,7 +467,7 @@ def update_bom(
         material = db.execute(select(Material).where(Material.id == item_payload.material_id)).scalar_one_or_none()
         if material is None:
             raise HTTPException(status_code=404, detail="原料不存在")
-        db.add(BOMItem(bom_id=bom.id, material_id=item_payload.material_id, standard_quantity=item_payload.standard_quantity))
+        db.add(BOMItem(bom_id=bom.id, material_id=item_payload.material_id, standard_quantity=item_payload.standard_quantity, min_quantity=item_payload.min_quantity, max_quantity=item_payload.max_quantity))
     db.commit()
     return api_response(data={"id": bom.id})
 
@@ -481,6 +488,7 @@ def delete_bom(
 
 @router.get("/tasks")
 def list_tasks(
+    legacy_only: bool = False,
     task_status: str = Query(default="ongoing", pattern="^(ongoing|closed|all)$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=100),
@@ -489,6 +497,8 @@ def list_tasks(
 ):
     completed_statuses = ["completed", "cancelled", "scrapped", "partially_scrapped", "reworked"]
     task_filters = []
+    if legacy_only:
+        task_filters.append(func.coalesce(ProductionTask.ext_json["factory_flow"].as_boolean(), False) == False)
     if task_status == "closed":
         task_filters.append(ProductionTask.status.in_(completed_statuses))
     elif task_status == "ongoing":
@@ -543,6 +553,7 @@ def list_tasks(
             {
                 "id": row.id,
                 "task_no": row.task_no,
+                "factory_flow": bool((row.ext_json or {}).get("factory_flow")),
                 "source_type": row.source_type,
                 "sales_order_id": row.sales_order_id,
                 "sales_order_no": sales_order_map[row.sales_order_id].order_no if row.sales_order_id in sales_order_map else None,
@@ -611,7 +622,7 @@ def get_task_detail(task_id: int, current_user: User = Depends(get_current_user)
     approver_map = {
         row.id: row for row in db.execute(select(User).where(User.id.in_(approver_ids))).scalars().all()
     } if approver_ids else {}
-    quality_task = db.execute(select(QualityTask).where(QualityTask.production_task_id == task.id)).scalar_one_or_none()
+    quality_task = db.execute(select(QualityTask).where(QualityTask.production_task_id == task.id).order_by(QualityTask.id.desc())).scalars().first()
     inventory_request = db.execute(
         select(InventoryOperationRequest)
         .where(
@@ -637,7 +648,7 @@ def get_task_detail(task_id: int, current_user: User = Depends(get_current_user)
                 "customer_name": sales_order.customer.name if sales_order.customer else None,
                 "status": sales_order.status,
                 "status_label": status_label(sales_order.status),
-            } if sales_order else None,
+            } if sales_order and not (task.ext_json or {}).get("factory_flow") else None,
             "product_id": task.product_id,
             "product_name": task.product.name if task.product else None,
             "parent_task_id": task.parent_task_id,
@@ -910,7 +921,7 @@ def finish_inbound(
     if current_user.role.code == "production" and task.created_by_id != current_user.id:
         raise HTTPException(status_code=403, detail="仅可处理本人创建的生产任务")
 
-    quality_task = db.execute(select(QualityTask).where(QualityTask.production_task_id == task.id)).scalar_one_or_none()
+    quality_task = db.execute(select(QualityTask).where(QualityTask.production_task_id == task.id).order_by(QualityTask.id.desc())).scalars().first()
     if task.requires_quality:
         if quality_task is None:
             raise HTTPException(status_code=404, detail="未找到对应质检任务")
@@ -1072,29 +1083,16 @@ def export_plan(plan_id: int, current_user: User = Depends(get_current_user), db
     def fmt(value):
         return value.strftime("%Y-%m-%d %H:%M") if value else "-"
 
+    packaging = db.get(PackagingConfig, detail["packaging_config_id"]) if detail.get("packaging_config_id") else None
+    weekdays = "、".join("周" + "一二三四五六日"[n] for n in detail.get("routine_weekdays", []) if n in range(7))
     lines = [
-        "生产计划详情",
-        "=" * 36,
-        f"计划号：{plan.plan_no}",
-        f"计划名称：{plan.plan_name or '-'}",
-        f"周期类型：{ {'annual': '年度计划', 'quarterly': '季度计划', 'monthly': '月度计划', 'weekly': '周度计划', 'custom': '自定义计划'}.get(plan.period_type, plan.period_type) }",
-        f"计划周期：{fmt(plan.period_start)} 至 {fmt(plan.period_end)}",
-        f"计划开工：{fmt(plan.scheduled_start_at)}",
-        f"计划完工：{fmt(plan.scheduled_end_at)}",
-        f"产品：{plan.product.name if plan.product else plan.product_id}",
-        f"计划数量：{float(plan.planned_quantity or 0)}",
-        f"关联客户订单：{plan.sales_order.order_no if plan.sales_order else '-'}",
-        f"责任人：{plan.assigned_user.full_name if plan.assigned_user else '-'}",
-        f"优先级：{ {'low': '低', 'normal': '普通', 'high': '高', 'urgent': '紧急'}.get(plan.priority, plan.priority) }",
-        f"产线/班组：{plan.line_name or '-'}",
-        "",
-        "排产与执行说明",
-        "-" * 36,
-        f"排产说明：{plan.scheduling_note or '-'}",
-        f"排产节奏：{detail.get('arrangement') or '-'}",
-        f"班次安排：{detail.get('shift') or '-'}",
-        f"计划细节说明：{detail.get('target_note') or '-'}",
-        "",
+        "生产计划详情", "=" * 36,
+        f"计划号 {plan.plan_no}", f"产品 {plan.product.name}", f"规格 {plan.product.specification or '-'}",
+        f"包装 {packaging.packaging_name if packaging else '使用 BOM 包装'}",
+        f"期望产量 {plan.planned_quantity} {plan.product.unit}", f"车间 {plan.line_name or '-'}",
+        f"执行工人 {plan.assigned_user.full_name if plan.assigned_user else '-'}",
+        f"生产要求 {plan.scheduling_note or '-'}", f"重复生产 {weekdays or '单次'}",
+        f"关联客户订单 {plan.sales_order.order_no if plan.sales_order else '-'}",
         "调整记录",
         "-" * 36,
         f"当前状态：{status_label(plan.status)}",
@@ -1643,10 +1641,11 @@ def update_plan(
 @router.post("/plans/{plan_id}/convert-task")
 def convert_plan_to_task(
     plan_id: int,
+    payload: PlanTaskSettings | None = None,
     current_user: User = Depends(require_roles("production")),
     db: Session = Depends(get_db),
 ):
-    return convert_plan_to_task_service(plan_id, current_user, db)
+    return convert_plan_to_task_service(plan_id, current_user, db, payload)
 
 
 @router.post("/tasks/{task_id}/cancel")

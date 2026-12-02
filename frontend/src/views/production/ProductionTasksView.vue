@@ -1,5 +1,7 @@
 <template>
   <div class="page-stack">
+    <ProductionSupplyBoard @changed="load" v-if="canManageTasks && ['team','department','sub_department','all'].includes(auth.user?.data_scope)" />
+    <FactoryBatchWork ref="batchWork" />
     <el-row :gutter="12" class="summary-row">
       <el-col :span="6"><el-card shadow="hover"><div class="summary-label">生产任务</div><div class="summary-value">{{ baseRows.length }}</div></el-card></el-col>
       <el-col :span="6"><el-card shadow="hover"><div class="summary-label">待特殊审批</div><div class="summary-value text-warning">{{ pendingSpecialCount }}</div></el-card></el-col>
@@ -7,7 +9,7 @@
       <el-col :span="6"><el-card shadow="hover"><div class="summary-label">返工任务</div><div class="summary-value">{{ reworkCount }}</div></el-card></el-col>
     </el-row>
 
-    <PageSection title="生产任务" description="支持创建生产任务、提交特殊领用审批，并将已完工任务单独分区展示。">
+    <PageSection title="任务创建与历史单据">
       <template #actions>
         <el-button @click="load">刷新</el-button>
         <el-button v-if="auth.isRole('production')" @click="openStocks">查看库存</el-button>
@@ -30,7 +32,6 @@
         <el-table-column prop="source_type" label="来源" width="120">
           <template #default="scope">{{ sourceLabel(scope.row.source_type) }}</template>
         </el-table-column>
-        <el-table-column prop="sales_order_no" label="来源订单" width="150" />
         <el-table-column prop="parent_task_no" label="来源父任务" width="150" />
         <el-table-column prop="planned_quantity" label="计划数量" width="110"><template #default="scope">{{ formatNumber(scope.row.planned_quantity) }}</template></el-table-column>
         <el-table-column prop="reported_quantity" label="报工数量" width="110"><template #default="scope">{{ formatNumber(scope.row.reported_quantity) }}</template></el-table-column>
@@ -343,7 +344,9 @@
           </el-select>
         </el-form-item>
         <el-form-item label="计划数量"><el-input-number v-model="createForm.planned_quantity" :min="0.01" style="width: 100%" /></el-form-item>
-        <el-form-item label="浮动比例"><el-input-number v-model="createForm.fluctuation_ratio" :min="0" :max="1" :step="0.01" style="width: 100%" /></el-form-item>
+        <el-form-item label="执行工人"><el-select v-model="createForm.worker_id" filterable><el-option v-for="w in workers" :key="w.id" :value="w.id" :label="w.full_name" /></el-select></el-form-item>
+        <el-form-item label="车间"><el-input v-model.trim="createForm.workshop" maxlength="100" /></el-form-item>
+        <el-form-item label="包装"><el-select v-model="createForm.packaging_config_id" clearable placeholder="使用 BOM 包装"><el-option v-for="p in packagingOptions" :key="p.id" :value="p.id" :label="p.packaging_name" /></el-select></el-form-item>
         <el-form-item label="目标仓库">
           <el-select v-model="createForm.warehouse_id" placeholder="默认廊坊工厂仓" style="width: 100%">
             <el-option v-for="item in finishedWarehouses" :key="item.id" :label="item.name" :value="item.id" />
@@ -354,18 +357,6 @@
       <el-alert v-if="createForm.product_id && !currentBom" type="warning" :closable="false" show-icon class="mb-12">
         <template #title>当前产品尚未配置 BOM，无法生成原料明细</template>
       </el-alert>
-      <div class="detail-toolbar">
-        <span>原料明细（按 BOM 自动生成）</span>
-        <span class="toolbar-tip">可直接调整领料数量；超出浮动上限的行后续会自动进入特殊领料审批</span>
-      </div>
-      <el-table :data="createForm.material_usages" border>
-        <el-table-column prop="material_name" label="原料" min-width="180" />
-        <el-table-column prop="standard_quantity" label="BOM 单耗" width="110"><template #default="scope">{{ formatNumber(scope.row.standard_quantity) }}</template></el-table-column>
-        <el-table-column prop="planned_quantity" label="计划耗用" width="110"><template #default="scope">{{ formatNumber(scope.row.planned_quantity) }}</template></el-table-column>
-        <el-table-column prop="allowed_quantity" label="浮动上限" width="110"><template #default="scope">{{ formatNumber(scope.row.allowed_quantity) }}</template></el-table-column>
-        <el-table-column label="申请领料" width="140"><template #default="scope"><el-input-number v-model="scope.row.requested_quantity" :min="0.01" :precision="2" style="width: 100%" /></template></el-table-column>
-        <el-table-column label="原因" min-width="220"><template #default="scope"><el-input v-model="scope.row.reason" placeholder="超额领料请填写原因" /></template></el-table-column>
-      </el-table>
       <template #footer>
         <el-button @click="createVisible = false">取消</el-button>
         <el-button type="primary" @click="createTask">创建任务</el-button>
@@ -515,8 +506,6 @@
         <el-descriptions-item label="产品">{{ taskDetail.product_name }}</el-descriptions-item>
         <el-descriptions-item label="来源">{{ sourceLabel(taskDetail.source_type) }}</el-descriptions-item>
         <el-descriptions-item label="父任务">{{ taskDetail.parent_task_no || '-' }}</el-descriptions-item>
-        <el-descriptions-item label="客户订单">{{ taskDetail.sales_order?.order_no || '-' }}</el-descriptions-item>
-        <el-descriptions-item label="订单客户">{{ taskDetail.sales_order?.customer_name || '-' }}</el-descriptions-item>
         <el-descriptions-item label="计划数量">{{ formatNumber(taskDetail.planned_quantity) }}</el-descriptions-item>
         <el-descriptions-item label="浮动比例">{{ formatNumber(Number(taskDetail.fluctuation_ratio || 0) * 100) }}%</el-descriptions-item>
         <el-descriptions-item label="状态">{{ statusLabel(taskDetail.status) }}</el-descriptions-item>
@@ -566,6 +555,8 @@
 </template>
 
 <script setup>
+import ProductionSupplyBoard from "../../components/ProductionSupplyBoard.vue"
+import FactoryBatchWork from "../../components/FactoryBatchWork.vue"
 import 'element-plus/es/components/alert/style/css'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/button/style/css'
@@ -650,9 +641,11 @@ const demandAssigneeId = ref(null)
 const productionUsers = ref([])
 
 const completedStatuses = ['completed', 'cancelled', 'scrapped', 'partially_scrapped', 'reworked']
-const canManageTasks = computed(() => auth.user?.role_code === 'production' && pagePermission.can('create'))
+const canManageTasks = computed(() => auth.user?.role_code === 'production' && ['team','department','sub_department','all'].includes(auth.user?.data_scope) && pagePermission.can('create'))
 const canAssignDemands = computed(() => auth.user?.role_code === 'production' && String(auth.user?.job_title || '').includes('总负责人'))
 const showTaskTabs = computed(() => !auth.isRole('quality'))
+const workers=ref([]), packagingOptions=ref([])
+onMounted(async()=>{if(canManageTasks.value){[workers.value,packagingOptions.value]=await Promise.all([get("/api/production/plan-users"),get("/api/master-data/packaging-configs?entity_type=global&active_only=true")])}})
 const createForm = reactive({ source_type: 'manual', sales_order_id: null, product_id: null, planned_quantity: 1, fluctuation_ratio: 0, notes: '', material_usages: [], fulfillment_demand_id: null, warehouse_id: null, create_raw_material_demands: false, raw_material_demands: [] })
 const finishedWarehouses = ref([])
 const purchaseRequestsPanel = ref(null)
@@ -760,7 +753,7 @@ function canShowInboundAction(row) {
 
 function resetCreateForm() {
   const factory = finishedWarehouses.value.find((item) => item.code === 'LANGFANG_RAW' || item.code === 'WH-RM')
-  Object.assign(createForm, { source_type: 'manual', sales_order_id: null, product_id: null, planned_quantity: 1, fluctuation_ratio: 0, notes: '', material_usages: [], fulfillment_demand_id: null, warehouse_id: factory?.id || null, create_raw_material_demands: false, raw_material_demands: [] })
+  Object.assign(createForm, { worker_id:null, workshop:'', packaging_config_id:null, source_type: 'manual', sales_order_id: null, product_id: null, planned_quantity: 1, fluctuation_ratio: 0, notes: '', material_usages: [], fulfillment_demand_id: null, warehouse_id: factory?.id || null, create_raw_material_demands: false, raw_material_demands: [] })
   selectedSalesOrder.value = null
   activeDemand.value = null
 }
@@ -851,6 +844,7 @@ function canCreateDemandTask(row) {
 async function applyFocusFromRoute() {
   const focusType = String(route.query.focusType || '')
   const focusId = Number(route.query.focusId || 0)
+  if (focusId && !focusType && await batchWork.value?.focus(focusId)) return
   if (focusType === 'fulfillment_demand' && focusId) {
     const matchedDemand = fulfillmentDemands.value.find((item) => Number(item.id) === focusId)
     if (matchedDemand && !createVisible.value) {
@@ -888,10 +882,12 @@ async function applyFocusFromRoute() {
   )
 }
 
+const batchWork = ref(null)
 async function load() {
+  await batchWork.value?.load()
   const taskStatus = showTaskTabs.value && activeTaskTab.value === 'closed' ? 'closed' : 'ongoing'
-  const taskData = await get(`/api/production/tasks?task_status=${taskStatus}&page=${pagination.page}&page_size=${pagination.pageSize}`)
-  rows.value = taskData.items || []
+  const taskData = await get(`/api/production/tasks?legacy_only=true&task_status=${taskStatus}&page=${pagination.page}&page_size=${pagination.pageSize}`)
+  rows.value = (taskData.items || []).filter(r => !r.factory_flow)
   total.value = Number(taskData.pagination?.total || 0)
   if (canManageTasks.value) {
     const demandData = await get(`/api/production/fulfillment-demands?status_group=${demandStatusTab.value}&page=${demandPagination.page}&page_size=${demandPagination.pageSize}`)
@@ -947,6 +943,7 @@ async function loadTaskDetail(id) {
 }
 
 async function createTask() {
+  if (!createForm.worker_id || !createForm.workshop) return ElMessage.warning("请选择执行工人并填写生产车间")
   if (!createForm.material_usages.length) {
     ElMessage.warning('请先选择已配置 BOM 的产品')
     return
@@ -977,11 +974,7 @@ async function createTaskDirect() {
   try {
     const result = await post('/api/production/tasks', {
       ...createForm,
-      material_usages: createForm.material_usages.map((item) => ({
-        material_id: item.material_id,
-        requested_quantity: item.requested_quantity,
-        reason: item.reason
-      }))
+      material_usages: []
     })
     try {
       if (activeDemand.value?.low_stock_todo_id) {
