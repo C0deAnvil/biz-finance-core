@@ -45,9 +45,9 @@ export const roleGuides = [
     checklist: [
       '生产前维护 BOM：成品、原料耗用、包装和版本必须准确。',
       '生产计划可转为生产任务，也可以直接新建生产任务。',
-      '目标仓库和领料仓库默认工厂仓库，领料审批只到对应仓库库管。',
+      '按实际需求分批申请领料，累计超上限时由主管审批，库管按实出库。',
       '原料不足时可提交采购需求；也可以创建不依赖销售订单的自主需求。',
-      '领料出库后组织生产，完工后按流程质检并申请成品入库。'
+      '领料后由库管直接核算实收并上传纸质凭证，逐批质检后正式上架。'
     ],
     pages: [['配方管理', '/production/boms'], ['生产计划', '/production/plans'], ['生产任务', '/production/tasks'], ['库存状态', '/inventory/stocks'], ['质检任务', '/quality/tasks']]
   },
@@ -136,11 +136,11 @@ export const workflows = [
     summary: '生产计划或补货需求形成任务，经领料、生产、质检和成品入库完成。',
     nodes: [
       { title: '计划 / 补货', owner: '生产 / 仓库', status: '待生产', page: '/production/plans', body: '来源可以是生产计划、销售缺货补货或手工创建。', tip: '先确认产品已经维护有效 BOM。' },
-      { title: '生产任务', owner: '生产', status: '待领料', page: '/production/tasks', body: '填写产品、计划数量、目标仓库和负责人，工厂仓库为默认目标。', tip: '生产任务可以继续拆分查看明细流程。' },
-      { title: '领料审批', owner: '工厂仓库库管', status: '待领料审批', page: '/production/approvals', body: '按照 BOM 计算原料与包装，审批只发送到领料仓库对应库管。', tip: '审批无反应时应显示具体权限或状态原因。' },
-      { title: '领料出库', owner: '工厂仓库库管', status: '待出库 → 已出库', page: '/inventory/stocks', body: '在库存作业请求中执行，形成出库流水并进入生产过程。', tip: '原料不足时由生产提交自主采购需求。' },
-      { title: '生产完成', owner: '生产', status: '待质检', page: '/production/tasks', body: '登记实际生产数量和完成情况，按设置进入质检。', tip: '实际产量与计划差异应在备注中说明。' },
-      { title: '质检与入库', owner: '质检 → 工厂仓库', status: '待质检 → 已入库', page: '/quality/tasks', body: '质检合格后生成成品入库请求，库管执行后任务完成。', tip: '所有动作会显示在关联销售订单时间轴。' }
+      { title: '生产任务', owner: '生产负责人', status: '生产中', page: '/production/tasks', body: '确认产品、规格、包装、期望产量、车间和执行工人。', tip: '每位工人使用独立生产账号，任务按工人编号追溯。' },
+      { title: '分批领料', owner: '工人 → 主管 → 库管', status: '待审批 / 待出库', page: '/production/tasks', body: '工人填写本次申请量，超累计上限送主管审批，库管填写实际出库数量并上传纸质单据。', tip: '余料可退回，申请量与实际出库量分别记录。' },
+      { title: '库管核算实收', owner: '库管', status: '待检', page: '/inventory/queues', body: '核对实重，独立填写两次数量并上传核算单，按批号登记待检位置。', tip: '生产实际产量以库管实收为准。' },
+      { title: '逐批质检', owner: '质检', status: '合格待上架 / 待隔离', page: '/quality/tasks', body: '按批号取样、上传检测报告并选择优级品、高级品、合格品或不合格品。', tip: '不合格批次通知相关负责人，由库管转入隔离区。' },
+      { title: '正式上架与结案', owner: '库管 / 生产负责人', status: '正式入库 / 结案', page: '/production/tasks', body: '库管核对批号并确认正式库位，负责人核对领退料和损耗后结案。', tip: '待检、待上架及隔离批次分别显示状态，销售置货使用已正式入库批次。' }
     ]
   },
   {

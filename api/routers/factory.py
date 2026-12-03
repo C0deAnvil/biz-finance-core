@@ -15,6 +15,19 @@ from services import factory_batches as flow
 from services.core import write_operation_log
 
 router = APIRouter(prefix="/production/factory", tags=["生产批次"])
+
+
+from api.routers.production_supply import planner
+from schemas.production import ProductionTaskCreate
+
+
+@router.post("/{task_id}/adopt")
+def adopt_legacy(task_id: int, payload: ProductionTaskCreate,
+                 db: Session = Depends(get_db), user: User = Depends(planner)):
+    from services.production_adoption import adopt
+    task = adopt(db, task_id, payload, user)
+    db.commit()
+    return api_response(data={"id": task.id, "task_no": task.task_no})
 Qty = Annotated[Decimal, Field(gt=0, max_digits=18, decimal_places=4)]
 Location = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 DB = Annotated[Session, Depends(get_db)]

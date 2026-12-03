@@ -23,7 +23,7 @@
       <el-form label-width="110px">
         <el-form-item label="选中需求量">{{ selectedTotal }}</el-form-item>
         <el-form-item label="期望产量"><el-input-number v-model="form.planned_quantity" :min=".0001" :precision="4" /></el-form-item>
-        <el-form-item label="执行工人"><el-select v-model="form.worker_id"><el-option v-for="u in workers" :key="u.id" :value="u.id" :label="u.full_name" /></el-select></el-form-item>
+        <el-form-item label="执行工人"><el-select v-model="form.worker_id"><el-option v-for="u in workers" :key="u.id" :value="u.id" :label="u.full_name+'（编号 '+u.id+'）'" /></el-select></el-form-item>
         <el-form-item label="生产车间"><el-input v-model.trim="form.workshop" /></el-form-item>
         <el-form-item label="目标仓库"><el-select v-model="form.warehouse_id"><el-option v-for="w in warehouses" :key="w.id" :value="w.id" :label="w.name" /></el-select></el-form-item>
         <el-form-item label="生产要求"><el-input v-model="form.notes" type="textarea" /></el-form-item>

@@ -1,25 +1,21 @@
 <template>
   <div class="page-stack">
     <ProductionSupplyBoard @changed="load" v-if="canManageTasks && ['team','department','sub_department','all'].includes(auth.user?.data_scope)" />
-    <FactoryBatchWork ref="batchWork" />
-    <el-row :gutter="12" class="summary-row">
-      <el-col :span="6"><el-card shadow="hover"><div class="summary-label">生产任务</div><div class="summary-value">{{ baseRows.length }}</div></el-card></el-col>
-      <el-col :span="6"><el-card shadow="hover"><div class="summary-label">待特殊审批</div><div class="summary-value text-warning">{{ pendingSpecialCount }}</div></el-card></el-col>
-      <el-col :span="6"><el-card shadow="hover"><div class="summary-label">待质检</div><div class="summary-value">{{ waitingQualityCount }}</div></el-card></el-col>
-      <el-col :span="6"><el-card shadow="hover"><div class="summary-label">返工任务</div><div class="summary-value">{{ reworkCount }}</div></el-card></el-col>
-    </el-row>
-
-    <PageSection title="任务创建与历史单据">
+    <FactoryBatchWork ref="batchWork">
       <template #actions>
         <el-button @click="load">刷新</el-button>
         <el-button v-if="auth.isRole('production')" @click="openStocks">查看库存</el-button>
         <el-button v-if="canManageTasks" @click="openPurchaseRequest">提交采购需求</el-button>
         <el-button v-if="canManageTasks" type="primary" @click="openCreate">新增任务</el-button>
       </template>
-
+    </FactoryBatchWork>
+    <details class="legacy-tasks">
+      <summary>旧版任务衔接与历史记录</summary>
+    <PageSection title="旧版任务记录">
+      <el-alert title="旧版未结任务由生产负责人确认工人、车间和期望产量后衔接新流程，再由库管直接核算实收。历史报工保留供核对。" type="info" :closable="false" />
       <el-tabs v-if="showTaskTabs" v-model="activeTaskTab" class="status-tabs">
-        <el-tab-pane :label="`进行中 (${ongoingRows.length})`" name="ongoing" />
-        <el-tab-pane :label="`已完工/已关闭 (${closedRows.length})`" name="closed" />
+        <el-tab-pane label="进行中" name="ongoing" />
+        <el-tab-pane label="已完工 / 已关闭" name="closed" />
       </el-tabs>
 
       <el-table :data="pagedRows" stripe :row-class-name="rowClassName">
@@ -34,7 +30,7 @@
         </el-table-column>
         <el-table-column prop="parent_task_no" label="来源父任务" width="150" />
         <el-table-column prop="planned_quantity" label="计划数量" width="110"><template #default="scope">{{ formatNumber(scope.row.planned_quantity) }}</template></el-table-column>
-        <el-table-column prop="reported_quantity" label="报工数量" width="110"><template #default="scope">{{ formatNumber(scope.row.reported_quantity) }}</template></el-table-column>
+        <el-table-column prop="reported_quantity" label="历史报工" width="110"><template #default="scope">{{ formatNumber(scope.row.reported_quantity) }}</template></el-table-column>
         <el-table-column prop="accepted_quantity" label="实际入库" width="110"><template #default="scope">{{ formatNumber(scope.row.accepted_quantity) }}</template></el-table-column>
         <el-table-column prop="scrap_quantity" label="报废数量" width="110"><template #default="scope">{{ formatNumber(scope.row.scrap_quantity) }}</template></el-table-column>
         <el-table-column label="状态" width="140">
@@ -44,15 +40,7 @@
         <el-table-column label="操作" :width="canManageTasks ? 460 : 120" fixed="right">
           <template #default="scope">
             <el-button size="small" text type="primary" @click="viewTask(scope.row)">详情</el-button>
-            <el-button v-if="canRequestMaterial(scope.row)" size="small" type="warning" @click="openMaterialRequest(scope.row)">领料申请</el-button>
-            <el-button
-              v-if="canShowInboundAction(scope.row)"
-              size="small"
-              type="primary"
-              @click="handleInboundAction(scope.row)"
-            >
-              {{ scope.row.status === 'material_issued' ? '提交入库申请' : '执行入库申请' }}
-            </el-button>
+            <el-button v-if="canManageTasks && !['completed','cancelled','scrapped','partially_scrapped','reworked'].includes(scope.row.status)" size="small" type="primary" @click="openAdopt(scope.row)">衔接新流程</el-button>
             <el-button v-if="canManageTasks" size="small" type="danger" plain @click="openCancel(scope.row)" :disabled="!canCancel(scope.row)">取消</el-button>
           </template>
         </el-table-column>
@@ -66,6 +54,7 @@
       />
     </PageSection>
 
+    </details>
     <PageSection v-if="canManageTasks" title="待生产补货需求" description="销售订单库存不足且产品为生产型时，会在此生成待处理需求。">
       <el-tabs v-model="demandStatusTab" class="status-tabs" @tab-change="handleDemandStatusChange">
         <el-tab-pane :label="`待完成 (${demandStatusTab === 'pending' ? demandTotal : ''})`" name="pending" />
@@ -312,7 +301,7 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="createVisible" title="新增生产任务" width="980px">
+    <el-dialog v-model="createVisible"  :title="adoptingId ? '确认旧任务衔接' : '新增生产任务'" width="980px">
       <el-alert v-if="activeDemand" type="warning" :closable="false" show-icon class="mb-12">
         <template #title>
           补货需求：{{ activeDemand.product_name || '-' }}，缺口 {{ formatNumber(activeDemand.shortage_quantity) }}；
@@ -321,13 +310,13 @@
         </template>
       </el-alert>
       <el-form :model="createForm" label-width="90px">
-        <el-form-item label="任务来源">
+        <el-form-item v-if="!adoptingId" label="任务来源">
           <el-select v-model="createForm.source_type" style="width: 100%" @change="handleSourceChange">
             <el-option label="手工排产" value="manual" />
             <el-option label="客户订单" value="sales_order" />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="createForm.source_type === 'sales_order'" label="客户订单">
+        <el-form-item v-if="!adoptingId && createForm.source_type === 'sales_order'" label="客户订单">
           <el-select v-model="createForm.sales_order_id" filterable style="width: 100%" @change="handleSalesOrderChange">
             <el-option v-for="item in salesOrders" :key="item.id" :label="`${item.order_no} / ${item.customer_name || '-'}`" :value="item.id" />
           </el-select>
@@ -339,12 +328,12 @@
           <el-table-column prop="bag_count" label="袋数" width="100"><template #default="scope">{{ formatNumber(scope.row.bag_count) }}</template></el-table-column>
         </el-table>
         <el-form-item label="产品">
-          <el-select v-model="createForm.product_id" filterable placeholder="输入产品编号、名称或规格搜索" style="width: 100%" @change="syncPlannedQuantity">
+          <el-select v-model="createForm.product_id" :disabled="Boolean(adoptingId)" filterable placeholder="输入产品编号、名称或规格搜索" style="width: 100%" @change="syncPlannedQuantity">
             <el-option v-for="item in availableProducts" :key="item.id" :label="[item.product_code, item.name, item.specification || '无规格'].join(' - ')" :value="item.id" />
           </el-select>
         </el-form-item>
-        <el-form-item label="计划数量"><el-input-number v-model="createForm.planned_quantity" :min="0.01" style="width: 100%" /></el-form-item>
-        <el-form-item label="执行工人"><el-select v-model="createForm.worker_id" filterable><el-option v-for="w in workers" :key="w.id" :value="w.id" :label="w.full_name" /></el-select></el-form-item>
+        <el-form-item label="期望产量"><el-input-number v-model="createForm.planned_quantity" :min="0.01" style="width: 100%" /></el-form-item>
+        <el-form-item label="执行工人"><el-select v-model="createForm.worker_id" filterable><el-option v-for="w in workers" :key="w.id" :value="w.id" :label="w.full_name+'（编号 '+w.id+'）'" /></el-select></el-form-item>
         <el-form-item label="车间"><el-input v-model.trim="createForm.workshop" maxlength="100" /></el-form-item>
         <el-form-item label="包装"><el-select v-model="createForm.packaging_config_id" clearable placeholder="使用 BOM 包装"><el-option v-for="p in packagingOptions" :key="p.id" :value="p.id" :label="p.packaging_name" /></el-select></el-form-item>
         <el-form-item label="目标仓库">
@@ -646,6 +635,7 @@ const canAssignDemands = computed(() => auth.user?.role_code === 'production' &&
 const showTaskTabs = computed(() => !auth.isRole('quality'))
 const workers=ref([]), packagingOptions=ref([])
 onMounted(async()=>{if(canManageTasks.value){[workers.value,packagingOptions.value]=await Promise.all([get("/api/production/plan-users"),get("/api/master-data/packaging-configs?entity_type=global&active_only=true")])}})
+const adoptingId = ref(null)
 const createForm = reactive({ source_type: 'manual', sales_order_id: null, product_id: null, planned_quantity: 1, fluctuation_ratio: 0, notes: '', material_usages: [], fulfillment_demand_id: null, warehouse_id: null, create_raw_material_demands: false, raw_material_demands: [] })
 const finishedWarehouses = ref([])
 const purchaseRequestsPanel = ref(null)
@@ -654,8 +644,6 @@ const completeForm = reactive({ produced_quantity: 0, scrap_quantity: 0, direct_
 const cancelForm = reactive({ reason: '' })
 
 const baseRows = computed(() => rows.value)
-const ongoingRows = computed(() => rows.value)
-const closedRows = computed(() => rows.value)
 const pagination = reactive({ page: 1, pageSize: 10 })
 const total = ref(0)
 const pageSizes = [10, 20, 50, 100]
@@ -752,6 +740,7 @@ function canShowInboundAction(row) {
 }
 
 function resetCreateForm() {
+  adoptingId.value = null
   const factory = finishedWarehouses.value.find((item) => item.code === 'LANGFANG_RAW' || item.code === 'WH-RM')
   Object.assign(createForm, { worker_id:null, workshop:'', packaging_config_id:null, source_type: 'manual', sales_order_id: null, product_id: null, planned_quantity: 1, fluctuation_ratio: 0, notes: '', material_usages: [], fulfillment_demand_id: null, warehouse_id: factory?.id || null, create_raw_material_demands: false, raw_material_demands: [] })
   selectedSalesOrder.value = null
@@ -942,8 +931,23 @@ async function loadTaskDetail(id) {
   taskDetail.value = await get(`/api/production/tasks/${id}`)
 }
 
+async function openAdopt(row) {
+  resetCreateForm()
+  activeDemand.value=null
+  const detail=await get('/api/production/tasks/'+row.id)
+  adoptingId.value=row.id
+  createForm.product_id=row.product_id
+  createForm.planned_quantity=Number(row.planned_quantity) || null
+  createForm.warehouse_id=detail.warehouse?.id || null
+  createForm.worker_id=null
+  createForm.workshop=''
+  buildCreateMaterialUsages()
+  createVisible.value=true
+}
+
 async function createTask() {
   if (!createForm.worker_id || !createForm.workshop) return ElMessage.warning("请选择执行工人并填写生产车间")
+  if (adoptingId.value) return createTaskDirect()
   if (!createForm.material_usages.length) {
     ElMessage.warning('请先选择已配置 BOM 的产品')
     return
@@ -972,7 +976,8 @@ async function createTask() {
 
 async function createTaskDirect() {
   try {
-    const result = await post('/api/production/tasks', {
+    const wasAdopting = Boolean(adoptingId.value)
+    const result = await post(adoptingId.value ? '/api/production/factory/'+adoptingId.value+'/adopt' : '/api/production/tasks', {
       ...createForm,
       material_usages: []
     })
@@ -984,7 +989,7 @@ async function createTaskDirect() {
       // 待办已完成等并发场景不影响任务创建结果
       console.warn('low_stock todo done failed', e)
     }
-    ElMessage.success(result?.task_no ? `已转生产任务，任务编号 ${result.task_no}` : '生产任务已创建')
+    ElMessage.success(wasAdopting ? '旧任务已衔接，库管可以直接核算实收' : result?.task_no ? `生产任务已创建，编号 ${result.task_no}` : '生产任务已创建')
     createVisible.value = false
     resetCreateForm()
     activeTaskTab.value = 'ongoing'

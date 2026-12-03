@@ -240,11 +240,12 @@ def _serialize_quality_task(
         "quality_cost_record_id": quality_cost.id if quality_cost else None,
         "quality_cost_status": quality_cost.status if quality_cost else None,
         "quality_cost_status_label": status_label(quality_cost.status) if quality_cost else None,
-        "can_record_inspection": status not in {"completed", "rejected", "scrapped", "rework_created"},
+        "can_record_inspection": status not in {"completed", "cancelled", "rejected", "scrapped", "rework_created"},
         "can_rework": status == "pending_disposition" and not transfer and not sample,
         "can_scrap": status == "pending_disposition" and not transfer and not sample,
         "can_allow_inbound": status == "ready_for_inbound" and not transfer and not sample,
         "can_apply_inbound": status == "ready_for_inbound" and source_type not in {
+            "manual", "sales_order", "routine_plan", "fulfillment_demand", "rework",
             "purchase_quality",
             "sales_return_reinspection",
             "purchase_return_reinspection",
@@ -773,7 +774,7 @@ def assign_quality_task(
     task = db.scalar(select(QualityTask).where(QualityTask.id == task_id).with_for_update())
     if task is None:
         raise HTTPException(status_code=404, detail="质检任务不存在")
-    if task.status in {"completed", "rework_created", "scrapped", "rejected"}:
+    if task.status in {"completed", "cancelled", "rework_created", "scrapped", "rejected"}:
         raise HTTPException(status_code=409, detail="历史质检任务不能重新分配")
     inspector = db.scalar(
         select(User).join(Role, User.role_id == Role.id).where(
@@ -892,7 +893,7 @@ def create_inspection(
     task = db.execute(select(QualityTask).where(QualityTask.id == payload.quality_task_id).with_for_update()).scalar_one_or_none()
     if task is None:
         raise HTTPException(status_code=404, detail="质检任务不存在")
-    if task.status in {"completed", "rejected", "scrapped", "rework_created"}:
+    if task.status in {"completed", "cancelled", "rejected", "scrapped", "rework_created"}:
         raise HTTPException(status_code=409, detail="当前质检任务状态不允许继续录入")
     sample = db.scalar(select(SupplierSample).where(SupplierSample.quality_task_id == task.id))
     if sample:

@@ -53,7 +53,7 @@
           <el-col :span="12"><el-form-item label="入库仓库"><el-select v-model="form.detail_json.warehouse_id" clearable placeholder="默认工厂仓"><el-option v-for="warehouse in warehouses" :key="warehouse.id" :value="warehouse.id" :label="warehouse.name" /></el-select></el-form-item></el-col>
           <el-col :span="12"><el-form-item label="期望产量"><el-input-number v-model="form.planned_quantity" :min="0.01" style="width: 100%" /></el-form-item></el-col>
           <el-col v-if="dialogMode !== 'convert' && form.plan_mode === 'routine'" :span="24"><el-form-item label="重复生产"><el-checkbox-group v-model="form.routine_weekdays"><el-checkbox v-for="day in weekdays" :key="day.value" :label="day.value">{{ day.label }}</el-checkbox></el-checkbox-group><div class="toolbar-tip">单次计划可直接转任务。选择工作日后，每个选定日期生成一张任务。</div></el-form-item></el-col>
-          <el-col :span="12"><el-form-item label="执行工人"><el-select v-model="form.assigned_user_id" clearable filterable style="width: 100%"><el-option v-for="item in productionUsers" :key="item.id" :label="item.full_name" :value="item.id" /></el-select></el-form-item></el-col>
+          <el-col :span="12"><el-form-item label="执行工人"><el-select v-model="form.assigned_user_id" clearable filterable style="width: 100%"><el-option v-for="item in productionUsers" :key="item.id" :label="item.full_name+'（编号 '+item.id+'）'" :value="item.id" /></el-select></el-form-item></el-col>
           <el-col :span="12"><el-form-item label="车间"><el-input v-model="form.line_name" placeholder="例如：1#产线 / 白班" /></el-form-item></el-col>
           <el-col :span="24"><el-form-item label="生产要求"><el-input v-model="form.scheduling_note" type="textarea" :rows="3" /></el-form-item></el-col>
         </el-row>

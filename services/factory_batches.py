@@ -220,7 +220,8 @@ def receive(db, task, user, p):
         check(issue and qty <= balance(rows, issue) - pending_return, "本次耗料超过来源批次剩余量")
         tx = db.scalar(select(InventoryTransaction).where(InventoryTransaction.related_type == "factory_ticket",
                        InventoryTransaction.related_id == key, InventoryTransaction.quantity < 0))
-        inputs.append({"cost_status": tx.cost_status if tx else "unpriced", "ticket": key, "material": issue.material_id, "batch": issue.batch_no, "quantity": str(qty)})
+        cost_status = tx.cost_status if tx else (task.ext_json or {}).get("legacy_ticket_cost_status", {}).get(str(key), "unpriced")
+        inputs.append({"cost_status": cost_status, "ticket": key, "material": issue.material_id, "batch": issue.batch_no, "quantity": str(qty)})
         issue.consumed += qty
         prices[key] = issue.unit_cost
         total_cost += qty * issue.unit_cost

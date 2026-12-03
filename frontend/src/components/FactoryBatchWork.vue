@@ -1,5 +1,6 @@
 <template>
-  <PageSection v-if="!approvals || rows.length" :title="approvals ? '生产待审批' : '生产批次作业'">
+  <PageSection v-if="!approvals || rows.length" :title="approvals ? '生产待审批' : '生产任务'">
+    <template #actions><slot name="actions" /></template>
     <form class="filters" @submit.prevent="load">
       <input v-model.trim="search" aria-label="查找任务或批号" placeholder="任务号、产品、工人或原料／成品批号" />
       <select v-if="!approvals" v-model="closed" aria-label="任务状态" @change="load"><option :value="false">进行中</option><option :value="true">已结案</option></select>

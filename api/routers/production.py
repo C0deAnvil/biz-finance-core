@@ -60,7 +60,6 @@ from services.display import status_label
 from services.production_service import (
     approve_special_request as approve_special_request_service,
     cancel_task as cancel_task_service,
-    complete_task as complete_task_service,
     convert_plan_to_task as convert_plan_to_task_service,
     create_plan as create_plan_service,
     generate_routine_tasks_for_date,
@@ -498,6 +497,7 @@ def list_tasks(
     completed_statuses = ["completed", "cancelled", "scrapped", "partially_scrapped", "reworked"]
     task_filters = []
     if legacy_only:
+        task_filters.append(ProductionTask.source_type.in_(["manual", "sales_order", "routine_plan", "fulfillment_demand", "rework"]))
         task_filters.append(func.coalesce(ProductionTask.ext_json["factory_flow"].as_boolean(), False) == False)
     if task_status == "closed":
         task_filters.append(ProductionTask.status.in_(completed_statuses))
@@ -899,7 +899,7 @@ def complete_task(
     current_user: User = Depends(require_roles("production")),
     db: Session = Depends(get_db),
 ):
-    return complete_task_service(task_id, payload, current_user, db)
+    raise HTTPException(410, "生产报工入口已停用，请由库管直接核算实收，旧任务请先衔接新流程")
 
 
 @router.post("/tasks/{task_id}/inbound")
@@ -909,99 +909,7 @@ def finish_inbound(
     current_user: User = Depends(require_roles("production")),
     db: Session = Depends(get_db),
 ):
-    task = db.execute(
-        select(ProductionTask)
-        .options(joinedload(ProductionTask.product), joinedload(ProductionTask.usages).joinedload(ProductionMaterialUsage.material))
-        .where(ProductionTask.id == task_id)
-    ).unique().scalar_one_or_none()
-    if task is None:
-        raise HTTPException(status_code=404, detail="生产任务不存在")
-    if task.status not in {"waiting_quality", "ready_for_inbound"}:
-        raise HTTPException(status_code=409, detail="当前生产任务未处于待入库状态")
-    if current_user.role.code == "production" and task.created_by_id != current_user.id:
-        raise HTTPException(status_code=403, detail="仅可处理本人创建的生产任务")
-
-    quality_task = db.execute(select(QualityTask).where(QualityTask.production_task_id == task.id).order_by(QualityTask.id.desc())).scalars().first()
-    if task.requires_quality:
-        if quality_task is None:
-            raise HTTPException(status_code=404, detail="未找到对应质检任务")
-        if quality_task.status != "completed":
-            raise HTTPException(status_code=409, detail="质检尚未准许入库")
-
-    warehouse = db.get(Warehouse, task.warehouse_id) if task.warehouse_id else get_factory_warehouse(db)
-    if payload.warehouse_id and payload.warehouse_id != warehouse.id:
-        override_warehouse = db.execute(select(Warehouse).where(Warehouse.id == payload.warehouse_id)).scalar_one_or_none()
-        if override_warehouse is None:
-            raise HTTPException(status_code=404, detail="入库仓库不存在")
-        if override_warehouse.warehouse_type not in {"raw", "finished"}:
-            raise HTTPException(status_code=409, detail="生产成品只能入廊坊工厂仓或成品仓")
-        warehouse = override_warehouse
-
-    produced_quantity = Decimal(task.produced_quantity or 0)
-    scrap_quantity = Decimal(task.scrap_quantity or 0)
-    sample_quantity = quality_sample_consumption(db, quality_task.id) if quality_task is not None else Decimal("0")
-    inbound_quantity = produced_quantity - sample_quantity
-    if inbound_quantity <= 0:
-        raise HTTPException(status_code=409, detail="当前生产任务产出数量无效，不能入库")
-    create_inventory_operation_request(
-        db,
-        operation_type="inbound",
-        request_category="production_quality_inbound" if quality_task is not None else "production_finished_inbound",
-        source_module="production",
-        source_type="production_task",
-        source_id=task.id,
-        source_no=task.task_no,
-        warehouse_id=warehouse.id,
-        requested_by_id=current_user.id,
-        items=[
-            {
-                "product_id": task.product_id,
-                "material_id": None,
-                "batch_no": quality_task.batch_no if quality_task else task.batch_no,
-                "quantity": float(inbound_quantity),
-                "unit_cost": 0,
-            }
-        ],
-        remark=payload.remark,
-        recipient_user_ids=_inventory_user_ids_for_warehouse(db, warehouse.id),
-        title=f"待执行生产入库 {task.task_no}",
-        description=f"生产任务 {task.task_no} 已提交入库申请，请库管执行成品入库。",
-    )
-
-    task.status = "ready_for_inbound"
-    if payload.preliminary_acceptance_note:
-        task.preliminary_acceptance_note = payload.preliminary_acceptance_note
-        task.completion_recorded_by_id = current_user.id
-    task.notes = f"{task.notes or ''}\n[入库申请] 仓库：{warehouse.name}；备注：{payload.remark or '无'}；初验：{payload.preliminary_acceptance_note or task.preliminary_acceptance_note or '无'}".strip()
-    create_notification(
-        db,
-        title="生产入库申请已提交",
-        content=f"生产任务 {task.task_no} 已向库管提交入库申请，数量 {float(inbound_quantity)}。",
-        module="production",
-        recipient_user_ids=list(dict.fromkeys([task.created_by_id, *_inventory_user_ids_for_warehouse(db, warehouse.id)])),
-        created_by_id=current_user.id,
-        category="info",
-    )
-
-    write_operation_log(
-        db,
-        user_id=current_user.id,
-        module="production",
-        action="complete_production_inbound",
-        content=f"提交生产任务 {task.task_no} 的成品入库申请",
-        after_data={
-            "task_id": task.id,
-            "task_no": task.task_no,
-            "quality_no": quality_task.quality_no if quality_task else None,
-            "warehouse_name": warehouse.name,
-            "quantity": float(inbound_quantity),
-            "sample_quantity": float(sample_quantity),
-            "scrap_quantity": float(scrap_quantity),
-            "status": task.status,
-        },
-    )
-    db.commit()
-    return api_response(data={"id": task.id, "status": task.status, "warehouse_name": warehouse.name})
+    raise HTTPException(410, "生产入库申请入口已停用，请由库管直接核算实收，旧任务请先衔接新流程")
 
 
 @router.get("/plans")
@@ -1118,7 +1026,7 @@ def list_plan_users(
     rows = db.execute(
         select(User)
         .join(Role, User.role_id == Role.id)
-        .where(Role.code.in_(["production", "system_admin"]), User.is_active.is_(True))
+        .where(Role.code == "production", User.is_active.is_(True))
         .order_by(User.full_name.asc(), User.id.asc())
     ).scalars().all()
     return api_response(
@@ -1126,6 +1034,7 @@ def list_plan_users(
             {
                 "id": row.id,
                 "full_name": row.full_name,
+                "worker_no": str(row.id),
                 "role_code": row.role.code if row.role else None,
             }
             for row in rows

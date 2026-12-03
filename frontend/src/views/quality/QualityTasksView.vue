@@ -356,13 +356,13 @@ const filteredRows = computed(() => {
 })
 
 const activeRows = computed(() => filteredRows.value.filter((item) => {
-  if (['completed', 'rework_created', 'scrapped'].includes(item.status)) return false
+  if (['completed', 'cancelled', 'rework_created', 'scrapped'].includes(item.status)) return false
   if (activeCategory.value === 'mine') return isAssignedToMe(item)
   if (activeCategory.value === 'other') return !['purchase', 'production', 'factory_batch', 'supplier_sample'].includes(item.source_category)
   if (item.source_category === "factory_batch") return activeCategory.value === "production"
   return item.source_category === activeCategory.value
 }))
-const historyRows = computed(() => filteredRows.value.filter((item) => ['completed', 'rework_created', 'scrapped'].includes(item.status)))
+const historyRows = computed(() => filteredRows.value.filter((item) => ['completed', 'cancelled', 'rework_created', 'scrapped'].includes(item.status)))
 const {
   pagination: activePagination,
   total: activeTotal,
