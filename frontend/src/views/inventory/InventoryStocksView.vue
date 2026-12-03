@@ -8,7 +8,7 @@
       <el-col :span="6"><el-card shadow="hover"><div class="summary-label">本页可置货量</div><div class="summary-value">{{ formatNumber(summary.availableQuantity) }}</div></el-card></el-col>
     </el-row>
 
-    <PageSection title="库存状态">
+    <PageSection title="库存状态" description="点击每行最左侧的“库存详情”，查看在库批号、数量、库位及质检档案。">
       <template #actions>
         <el-select v-model="filters.warehouseId" clearable placeholder="仓库" class="w-180">
           <el-option v-for="item in warehouses" :key="item.id" :label="item.name" :value="item.id" />
@@ -27,7 +27,13 @@
       </template>
 
       <div class="inventory-table-scroll inventory-status-table-scroll">
-      <el-table class="inventory-status-table" :data="pagedRows" stripe :fit="false" :row-class-name="stockRowClassName">
+      <el-table class="inventory-status-table" :data="pagedRows" stripe :fit="false" :row-class-name="stockRowClassName" scrollbar-always-on>
+        <el-table-column label="库存详情" width="125" fixed="left" align="center">
+          <template #default="scope">
+            <el-button v-if="scope.row.id > 0" size="small" type="primary" @click="openBatches(scope.row)">库存详情</el-button>
+            <span v-else class="text-muted">暂无库存记录</span>
+          </template>
+        </el-table-column>
         <el-table-column prop="warehouse_name" label="仓库" width="180" />
         <el-table-column label="类型" width="100">
           <template #default="scope">
@@ -97,10 +103,9 @@
           </template>
         </el-table-column>
         <el-table-column prop="updated_at" label="更新时间" min-width="170"><template #default="scope">{{ formatDateTime(scope.row.updated_at) }}</template></el-table-column>
-        <el-table-column label="操作" width="330" fixed="right">
+        <el-table-column label="其他操作" width="270" fixed="right">
           <template #default="scope">
             <el-button size="small" text type="primary" @click="openTransactions(scope.row)">查看流水</el-button>
-            <el-button v-if="scope.row.id > 0" size="small" text type="primary" @click="openBatches(scope.row)">详情</el-button>
             <el-button v-if="canAuditReservations && scope.row.id > 0 && scope.row.item_type === 'product'" size="small" text type="primary" @click="openReservations(scope.row)">占货明细</el-button>
             <el-button v-if="canAdjustCost && scope.row.id > 0" size="small" text type="warning" @click="openCostAdjustment(scope.row)">成本调整</el-button>
           </template>
@@ -1160,7 +1165,8 @@ watch(
   scrollbar-width: thin;
   scrollbar-color: #9db5c7 transparent;
 }
-.inventory-status-table { min-width: 1760px; }
+.inventory-status-table-scroll { overflow-x: hidden; }
+.inventory-status-table { width: 100%; min-width: 0; }
 .inventory-operation-table-scroll { overflow-x: hidden; }
 .inventory-operation-table { width: 100%; min-width: 100%; }
 .inventory-transaction-table { min-width: 2050px; }
@@ -1183,14 +1189,15 @@ watch(
     padding-bottom: 8px;
   }
 
-  .inventory-status-table,
   .inventory-transaction-table {
     width: max-content !important;
     max-width: none !important;
   }
 
   .inventory-status-table {
-    min-width: 1760px !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
   }
 
   .inventory-operation-table {
