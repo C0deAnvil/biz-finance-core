@@ -831,6 +831,10 @@ def create_task(
         )
     from services.production_supply import cover_open_orders
     cover_open_orders(db, task, current_user)
+    from services.production_runs import ensure_run
+    from services.production_printing import enqueue
+    ensure_run(db, task)
+    enqueue(db, task)
     try:
         if commit:
             db.commit()

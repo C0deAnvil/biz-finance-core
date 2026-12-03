@@ -4,7 +4,7 @@ from decimal import Decimal
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from models import (Attachment, FactoryLot, Inventory, InventoryBatch, InventoryTransaction,
+from models import (Attachment, FactoryLot, FactoryProductionRun, Inventory, InventoryBatch, InventoryTransaction,
                     ProductionTask, QualityInspection, QualityTask, SalesBatchAllocation,
                     SalesOrderItem)
 from services.time_utils import now_local
@@ -23,6 +23,7 @@ def batch_record(db, stock, batch=None, lot=None, include_history=False):
         lot = db.scalar(select(FactoryLot).join(ProductionTask).where(
             FactoryLot.batch_no == batch.batch_no, ProductionTask.product_id == stock.product_id))
     task = db.get(ProductionTask, lot.task_id) if lot else None
+    run = db.get(FactoryProductionRun, lot.run_id) if lot and lot.run_id else None
     meta = dict(batch.detail_json or {}) if batch else {}
     task_meta = task.ext_json or {} if task else {}
     own_lot = lot and task.warehouse_id == stock.warehouse_id
@@ -65,6 +66,7 @@ def batch_record(db, stock, batch=None, lot=None, include_history=False):
         source=meta.get("source_note") or ("生产实收批次" if lot else "历史批次"),
         assumed=bool(meta.get("assumed")), quality_no=qc.quality_no if qc else None,
         unit_weight_unknown=bool(meta.get("unit_weight_unknown")),
+        run_no=run.run_no if run else None,
         quality_task_id=qc.id if qc else None, receipt_attachment_id=lot.receipt_attachment_id if lot else None,
         inspections=[dict(id=i.id, grade=i.grade, result=i.result_text, summary=i.report_summary,
                           inspected_at=i.inspected_at) for i in inspections],

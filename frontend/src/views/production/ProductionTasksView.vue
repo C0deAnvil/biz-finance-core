@@ -9,52 +9,7 @@
         <el-button v-if="canManageTasks" type="primary" @click="openCreate">新增任务</el-button>
       </template>
     </FactoryBatchWork>
-    <details class="legacy-tasks">
-      <summary>旧版任务衔接与历史记录</summary>
-    <PageSection title="旧版任务记录">
-      <el-alert title="旧版未结任务由生产负责人确认工人、车间和期望产量后衔接新流程，再由库管直接核算实收。历史报工保留供核对。" type="info" :closable="false" />
-      <el-tabs v-if="showTaskTabs" v-model="activeTaskTab" class="status-tabs">
-        <el-tab-pane label="进行中" name="ongoing" />
-        <el-tab-pane label="已完工 / 已关闭" name="closed" />
-      </el-tabs>
 
-      <el-table :data="pagedRows" stripe :row-class-name="rowClassName">
-        <el-table-column prop="task_no" label="任务号" width="150">
-          <template #default="scope">
-            <span :style="scope.row.order_type_color ? { color: scope.row.order_type_color, fontWeight: 600 } : {}">{{ scope.row.task_no }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="product_name" label="产品" min-width="160" />
-        <el-table-column prop="source_type" label="来源" width="120">
-          <template #default="scope">{{ sourceLabel(scope.row.source_type) }}</template>
-        </el-table-column>
-        <el-table-column prop="parent_task_no" label="来源父任务" width="150" />
-        <el-table-column prop="planned_quantity" label="计划数量" width="110"><template #default="scope">{{ formatNumber(scope.row.planned_quantity) }}</template></el-table-column>
-        <el-table-column prop="reported_quantity" label="历史报工" width="110"><template #default="scope">{{ formatNumber(scope.row.reported_quantity) }}</template></el-table-column>
-        <el-table-column prop="accepted_quantity" label="实际入库" width="110"><template #default="scope">{{ formatNumber(scope.row.accepted_quantity) }}</template></el-table-column>
-        <el-table-column prop="scrap_quantity" label="报废数量" width="110"><template #default="scope">{{ formatNumber(scope.row.scrap_quantity) }}</template></el-table-column>
-        <el-table-column label="状态" width="140">
-          <template #default="scope"><el-tag :type="statusType(scope.row.status)">{{ statusLabel(scope.row.status) }}</el-tag></template>
-        </el-table-column>
-        <el-table-column prop="batch_no" label="批次号" min-width="160" />
-        <el-table-column label="操作" :width="canManageTasks ? 460 : 120" fixed="right">
-          <template #default="scope">
-            <el-button size="small" text type="primary" @click="viewTask(scope.row)">详情</el-button>
-            <el-button v-if="canManageTasks && !['completed','cancelled','scrapped','partially_scrapped','reworked'].includes(scope.row.status)" size="small" type="primary" @click="openAdopt(scope.row)">衔接新流程</el-button>
-            <el-button v-if="canManageTasks" size="small" type="danger" plain @click="openCancel(scope.row)" :disabled="!canCancel(scope.row)">取消</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-      <AppPagination
-        v-model:page="pagination.page"
-        v-model:page-size="pagination.pageSize"
-        :total="total"
-        :page-sizes="pageSizes"
-        @change="handleTaskPaginationChange"
-      />
-    </PageSection>
-
-    </details>
     <PageSection v-if="canManageTasks" title="待生产补货需求" description="销售订单库存不足且产品为生产型时，会在此生成待处理需求。">
       <el-tabs v-model="demandStatusTab" class="status-tabs" @tab-change="handleDemandStatusChange">
         <el-tab-pane :label="`待完成 (${demandStatusTab === 'pending' ? demandTotal : ''})`" name="pending" />
@@ -630,7 +585,7 @@ const demandAssigneeId = ref(null)
 const productionUsers = ref([])
 
 const completedStatuses = ['completed', 'cancelled', 'scrapped', 'partially_scrapped', 'reworked']
-const canManageTasks = computed(() => auth.user?.role_code === 'production' && ['team','department','sub_department','all'].includes(auth.user?.data_scope) && pagePermission.can('create'))
+const canManageTasks = computed(() => auth.isRole('system_admin') || (auth.isRole('production') && ['team','department','sub_department','all'].includes(auth.user?.data_scope) && pagePermission.can('create')))
 const canAssignDemands = computed(() => auth.user?.role_code === 'production' && String(auth.user?.job_title || '').includes('总负责人'))
 const showTaskTabs = computed(() => !auth.isRole('quality'))
 const workers=ref([]), packagingOptions=ref([])
@@ -875,9 +830,8 @@ const batchWork = ref(null)
 async function load() {
   await batchWork.value?.load()
   const taskStatus = showTaskTabs.value && activeTaskTab.value === 'closed' ? 'closed' : 'ongoing'
-  const taskData = await get(`/api/production/tasks?legacy_only=true&task_status=${taskStatus}&page=${pagination.page}&page_size=${pagination.pageSize}`)
-  rows.value = (taskData.items || []).filter(r => !r.factory_flow)
-  total.value = Number(taskData.pagination?.total || 0)
+  rows.value=[]
+  total.value=0
   if (canManageTasks.value) {
     const demandData = await get(`/api/production/fulfillment-demands?status_group=${demandStatusTab.value}&page=${demandPagination.page}&page_size=${demandPagination.pageSize}`)
     fulfillmentDemands.value = demandData.items || demandData || []

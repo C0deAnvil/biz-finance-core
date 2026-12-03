@@ -107,14 +107,40 @@ def test_agent_rejects_renamed_sumatra_installer(tmp_path, monkeypatch):
     run.assert_not_called()
 
 
-def test_startup_claim_requests_failed_job_recovery():
+def test_startup_claim_requests_failed_job_recovery(monkeypatch):
+    monkeypatch.delenv("YECAI_PRINT_DOCUMENT_KINDS", raising=False)
     with patch.object(agent, "request", return_value=None) as request:
         assert agent.run_once(recover_failed=True) is None
     request.assert_called_once_with(
         "/api/printing/agent/jobs/claim",
         method="POST",
-        data={"recover_failed": True},
+        data={"recover_failed": True, "document_kinds": ["placement", "shipment", "production"]},
     )
+
+
+def test_production_only_printer_does_not_claim_warehouse_documents(monkeypatch):
+    monkeypatch.setenv("YECAI_PRINT_DOCUMENT_KINDS", "production")
+    with patch.object(agent,"request",return_value=None) as request:
+        assert agent.run_once() is None
+    assert request.call_args.kwargs['data']['document_kinds']==['production']
+
+
+def test_production_sheet_uses_a4_portrait_without_changing_warehouse_settings(monkeypatch,tmp_path):
+    pdf=tmp_path/'production.pdf'
+    pdf.write_bytes(b'%PDF-1.4\n')
+    executable=tmp_path/'SumatraPDF.exe'
+    executable.touch()
+    (tmp_path/'libmupdf.dll').touch()
+    command=[str(executable),'-print-to','Factory Printer','-print-settings','paper=A5,landscape,fit','-silent','{file}']
+    monkeypatch.setenv('YECAI_PRINT_COMMAND_JSON',json.dumps(command))
+    monkeypatch.setattr(agent.sys,'platform','win32')
+    monkeypatch.setattr(agent,'_windows_spooler_snapshot',lambda *args:{'printer_status':'Normal','jobs':{}})
+    monkeypatch.setattr(agent,'_wait_for_windows_spooler',lambda *args:'spooler_completed')
+    with patch.object(agent.subprocess,'run') as run:
+        assert agent.submit_pdf_to_printer(pdf,document_kind='production')=='spooler_completed'
+    submitted=run.call_args.args[0]
+    assert submitted[submitted.index('-print-settings')+1]=='paper=A4,portrait,fit'
+    assert agent.print_command()==command
 
 
 @pytest.mark.parametrize("status,message", [

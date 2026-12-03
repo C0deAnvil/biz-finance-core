@@ -235,6 +235,8 @@ def receive(db, task, user, p):
     count = int((p.quantity / size).to_integral_value(rounding="ROUND_CEILING"))
     check(not p.lot_inputs or len(p.lot_inputs) == count, "实际耗料明细的批次数与实重拆批不一致")
     prefix, seq = batch_sequence(db, task)
+    from services.production_runs import ensure_run
+    run = ensure_run(db, task)
     remaining, remaining_cost = p.quantity, total_cost.quantize(QUANTUM)
     allocations = [Decimal(i["quantity"]) for i in inputs]
     for index in range(count):
@@ -254,7 +256,7 @@ def receive(db, task, user, p):
             sources.append({**source, "quantity": str(used)})
         if p.lot_inputs and qty != remaining:
             cost = sum((Decimal(src["quantity"]) * prices[src["ticket"]] for src in sources), ZERO).quantize(QUANTUM, rounding="ROUND_DOWN")
-        db.add(FactoryLot(task_id=task.id, batch_no=batch, quality_task_id=qc.id, received_by=user.id,
+        db.add(FactoryLot(task_id=task.id, run_id=run.id, batch_no=batch, quality_task_id=qc.id, received_by=user.id,
                           receipt_attachment_id=p.attachment_id, quantity=qty, material_cost=cost, sources=sources,
                           location=p.location.strip() or "待检区", staging_location=p.location.strip() or "待检区", status="testing"))
         remaining -= qty

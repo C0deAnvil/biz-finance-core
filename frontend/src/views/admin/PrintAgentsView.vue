@@ -1,6 +1,6 @@
 <template>
   <div class="print-admin">
-    <PageSection title="打印设备认证码" description="认证码仅在创建时显示一次；停用后设备立即无法领取或下载置货单、发货单。">
+    <PageSection title="打印设备认证码" description="认证码仅在创建时显示一次；停用后设备立即无法领取或下载置货单、发货单和生产任务单。">
       <template #actions>
         <el-button @click="load">刷新</el-button>
         <el-button type="primary" @click="createVisible = true">生成认证码</el-button>
@@ -18,8 +18,8 @@
     <PageSection title="自动打印任务" description="已完成记录保留三天；待确认、失败和待重试任务继续保留，避免漏单。">
       <el-table :data="jobs" stripe>
         <el-table-column prop="id" label="任务编号" width="110" />
-        <el-table-column prop="order_id" label="订单 ID" width="110" />
-        <el-table-column label="单据类型" width="110"><template #default="scope">{{ scope.row.document_kind === 'shipment' ? '发货单' : '置货单' }}</template></el-table-column>
+        <el-table-column label="业务单 ID" width="110"><template #default="scope">{{ scope.row.production_task_id || scope.row.order_id }}</template></el-table-column>
+        <el-table-column label="单据类型" width="110"><template #default="scope">{{ scope.row.document_kind === 'production' ? '生产任务单' : scope.row.document_kind === 'shipment' ? '发货单' : '置货单' }}</template></el-table-column>
         <el-table-column label="状态" width="150"><template #default="scope"><el-tag :type="printJobStatus(scope.row.status).type">{{ printJobStatus(scope.row.status).label }}</el-tag></template></el-table-column>
         <el-table-column prop="attempts" label="尝试次数" width="100" />
         <el-table-column prop="last_error" label="错误" min-width="260" show-overflow-tooltip />
@@ -61,7 +61,7 @@
         <el-table-column prop="action" label="动作" width="100"><template #default="scope">{{ scope.row.action === 'placement' ? '整单置货' : '整单发货' }}</template></el-table-column>
         <el-table-column prop="result" label="结果" width="100"><template #default="scope"><el-tag :type="scope.row.result === 'success' ? 'success' : 'danger'">{{ scope.row.result === 'success' ? '成功' : '拒绝' }}</el-tag></template></el-table-column>
         <el-table-column prop="message" label="处理结果" min-width="300" show-overflow-tooltip />
-        <el-table-column prop="order_id" label="订单 ID" width="110" />
+        <el-table-column label="业务单 ID" width="110"><template #default="scope">{{ scope.row.production_task_id || scope.row.order_id }}</template></el-table-column>
       </el-table>
     </PageSection>
 

@@ -60,6 +60,7 @@ INACTIVE_TASK_STATUSES = (
     "partially_scrapped",
     "reworked",
     "rework_pending",
+    "legacy_archived",
 )
 
 StockKey = tuple[str, int | None]

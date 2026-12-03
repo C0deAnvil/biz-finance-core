@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 from hashlib import sha256
+from typing import Literal
 import secrets
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -13,7 +14,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import get_db
 from dependencies import get_current_user, require_roles
-from models import FulfillmentDemand, InventoryDispatchQueue, PlacementPrintAccessLog, PlacementPrintAgent, PlacementPrintJob, SalesOrder, SalesOrderItem, StockTransfer, User
+from models import FulfillmentDemand, InventoryDispatchQueue, PlacementPrintAccessLog, PlacementPrintAgent, PlacementPrintJob, ProductionTask, SalesOrder, SalesOrderItem, StockTransfer, User
 from responses import api_response
 from services.order_printing import render_order_pdf, render_production_demand_pdf
 from services.stock_transfer_printing import render_stock_transfer_pdf
@@ -37,6 +38,7 @@ class JobResult(BaseModel):
 
 class JobClaim(BaseModel):
     recover_failed: bool = False
+    document_kinds: list[Literal["placement", "shipment", "production"]] = Field(default_factory=lambda: ["placement", "shipment"], min_length=1, max_length=3)
 
 
 class PrintMark(BaseModel):
@@ -294,11 +296,28 @@ def _sync_new_jobs(db: Session, agent: PlacementPrintAgent) -> None:
             except IntegrityError:
                 # Another polling device created the same durable job first.
                 pass
+    ids = db.scalars(select(ProductionTask.id).where(
+        ProductionTask.ext_json["factory_flow"].as_boolean().is_(True),
+        ProductionTask.status.in_(["factory_open", "factory_review"]),
+        ProductionTask.created_at >= activated_at,
+        ProductionTask.ext_json["production_printed_at"].as_string().is_(None),
+        ~select(PlacementPrintJob.id).where(PlacementPrintJob.production_task_id == ProductionTask.id).exists(),
+    ).order_by(ProductionTask.id).limit(100)).all()
+    for task_id in ids:
+        try:
+            with db.begin_nested():
+                db.add(PlacementPrintJob(production_task_id=task_id, document_kind="production", status="pending"))
+                db.flush()
+        except IntegrityError:
+            pass
     db.commit()
 
 
 def _ready_print_job_clause():
     return or_(
+        and_(PlacementPrintJob.document_kind == "production",
+             ProductionTask.ext_json["factory_flow"].as_boolean().is_(True),
+             ProductionTask.status.in_(["factory_open", "factory_review"])),
         and_(
             PlacementPrintJob.document_kind == "placement",
             InventoryDispatchQueue.placement_printed_at.is_(None),
@@ -314,6 +333,8 @@ def _ready_print_job_clause():
 
 
 def _set_queue_print_state(queue: InventoryDispatchQueue, document_kind: str, *, status: str, method: str | None = None, printed_at=None, printed_by_id=None, increment=False):
+    if queue is None or document_kind == "production":
+        return
     prefix = "shipment" if document_kind == "shipment" else "placement"
     setattr(queue, f"{prefix}_print_status", status)
     setattr(queue, f"{prefix}_print_method", method)
@@ -331,11 +352,13 @@ def claim_job(payload: JobClaim, request: Request, x_print_agent_token: str | No
     if payload.recover_failed:
         failed_jobs = db.scalars(
             select(PlacementPrintJob)
-            .join(InventoryDispatchQueue, InventoryDispatchQueue.id == PlacementPrintJob.queue_id)
-            .join(SalesOrder, SalesOrder.id == InventoryDispatchQueue.sales_order_id)
+            .outerjoin(InventoryDispatchQueue, InventoryDispatchQueue.id == PlacementPrintJob.queue_id)
+            .outerjoin(SalesOrder, SalesOrder.id == InventoryDispatchQueue.sales_order_id)
+            .outerjoin(ProductionTask, ProductionTask.id == PlacementPrintJob.production_task_id)
             .where(
                 PlacementPrintJob.status == "failed",
                 _ready_print_job_clause(),
+                PlacementPrintJob.document_kind.in_(payload.document_kinds),
             )
         ).all()
         for failed_job in failed_jobs:
@@ -348,10 +371,12 @@ def claim_job(payload: JobClaim, request: Request, x_print_agent_token: str | No
     now = now_local()
     job = db.execute(
         select(PlacementPrintJob)
-        .join(InventoryDispatchQueue, InventoryDispatchQueue.id == PlacementPrintJob.queue_id)
-        .join(SalesOrder, SalesOrder.id == InventoryDispatchQueue.sales_order_id)
+        .outerjoin(InventoryDispatchQueue, InventoryDispatchQueue.id == PlacementPrintJob.queue_id)
+        .outerjoin(SalesOrder, SalesOrder.id == InventoryDispatchQueue.sales_order_id)
+            .outerjoin(ProductionTask, ProductionTask.id == PlacementPrintJob.production_task_id)
         .where(
             _ready_print_job_clause(),
+                PlacementPrintJob.document_kind.in_(payload.document_kinds),
             PlacementPrintJob.attempts < 5,
             (PlacementPrintJob.status == "pending") |
             ((PlacementPrintJob.status == "leased") & (PlacementPrintJob.lease_until < now)),
@@ -374,6 +399,7 @@ def claim_job(payload: JobClaim, request: Request, x_print_agent_token: str | No
     return api_response(data={
         "id": job.id,
         "order_id": order_id,
+        "production_task_id": job.production_task_id,
         "document_kind": job.document_kind,
         "lease_token": lease_token,
         "pdf_path": f"/api/printing/agent/jobs/{job.id}/pdf",
@@ -392,6 +418,12 @@ def _leased_job(db: Session, job_id: int, agent: PlacementPrintAgent, lease_toke
 def agent_job_pdf(job_id: int, request: Request, x_print_agent_token: str | None = Header(default=None), x_print_lease_token: str | None = Header(default=None), db: Session = Depends(get_db)):
     agent = _agent(db, x_print_agent_token, request)
     job = _leased_job(db, job_id, agent, x_print_lease_token or "")
+    if job.document_kind == "production":
+        from services.production_printing import render_task_pdf
+        task = db.get(ProductionTask, job.production_task_id)
+        if not task or task.status not in {"factory_open", "factory_review"}:
+            raise HTTPException(409, "生产任务已停止，不能继续自动打印")
+        return Response(render_task_pdf(task), media_type="application/pdf", headers={"Cache-Control":"no-store"})
     queue = db.scalar(
         select(InventoryDispatchQueue)
         .options(joinedload(InventoryDispatchQueue.warehouse))
@@ -411,6 +443,10 @@ def complete_job(job_id: int, payload: JobResult, request: Request, x_print_agen
     job.lease_token_hash = None
     job.lease_until = None
     if verified:
+        if job.document_kind == "production":
+            task = db.get(ProductionTask, job.production_task_id)
+            task.ext_json = {**(task.ext_json or {}), "production_printed_at":job.printed_at.isoformat(),
+                             "production_print_count":int((task.ext_json or {}).get("production_print_count",0))+1}
         _set_queue_print_state(
             job.queue,
             job.document_kind,
@@ -546,7 +582,8 @@ def list_jobs(current_user: User = Depends(_system_admin), db: Session = Depends
     rows = db.scalars(select(PlacementPrintJob).order_by(PlacementPrintJob.id.desc()).limit(100)).all()
     return api_response(data=[{
         "id": row.id,
-        "order_id": row.queue.sales_order_id,
+        "order_id": row.queue.sales_order_id if row.queue else None,
+        "production_task_id": row.production_task_id,
         "document_kind": row.document_kind,
         "status": row.status,
         "attempts": row.attempts,
@@ -602,3 +639,47 @@ def purge_old_completed_print_jobs(db: Session) -> int:
     ))
     db.commit()
     return result.rowcount or 0
+
+
+@router.get("/production-tasks/{task_id}.pdf")
+def production_task_pdf(task_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from services.factory_batches import lock_task, check
+    from api.routers.factory import capabilities
+    from services.production_printing import render_task_pdf
+    task = lock_task(db, task_id)
+    check(any(capabilities(db, task, user).values()), "无权查看这张生产任务单", 403)
+    return Response(render_task_pdf(task), media_type="application/pdf", headers={
+        "Content-Disposition":f'inline; filename="production-{task.task_no}.pdf"',"Cache-Control":"no-store"})
+
+
+@router.post("/production-tasks/{task_id}/mark-printed")
+def mark_production_printed(task_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from services.factory_batches import lock_task, check
+    from api.routers.factory import capabilities
+    from services.production_printing import enqueue
+    task = lock_task(db, task_id)
+    check(any(capabilities(db, task, user).values()), "无权处理这张生产任务单", 403)
+    job = enqueue(db, task)
+    check(not (job.status == "leased" and job.lease_until and job.lease_until > now_local()), "自动打印设备正在处理，请先核对是否已出纸")
+    job.status, job.printed_at = "manual_printed", now_local()
+    task.ext_json = {**(task.ext_json or {}), "production_printed_at":job.printed_at.isoformat(),
+                     "production_print_count":int((task.ext_json or {}).get("production_print_count",0))+1}
+    job.lease_token_hash, job.lease_until, job.last_error = None, None, None
+    db.commit()
+    return api_response(data={"status":job.status})
+
+
+@router.post("/production-tasks/{task_id}/queue")
+def queue_production_print(task_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from services.factory_batches import lock_task, check
+    from api.routers.factory import capabilities
+    from services.production_printing import enqueue
+    task = lock_task(db, task_id)
+    check(any(capabilities(db, task, user).values()), "无权打印这张生产任务单", 403)
+    check(task.status in {"factory_open", "factory_review"}, "已停止的任务不能安排自动打印")
+    job = enqueue(db, task)
+    if job.status in {"failed", "submitted", "manual_printed", "printed"}:
+        job.status, job.attempts, job.last_error = "pending", 0, None
+        job.printed_at, job.lease_until, job.lease_token_hash = None, None, None
+    db.commit()
+    return api_response(data={"id":job.id, "status":job.status})

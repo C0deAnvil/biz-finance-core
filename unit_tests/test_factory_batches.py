@@ -87,6 +87,14 @@ def test_weighed_receipt_release_quarantine_return_and_close(disposition):
             factory.receive(task_id, receipt, db, keeper)
         lots = list(db.scalars(select(FactoryLot).order_by(FactoryLot.id)))
         assert [l.quantity for l in lots] == [1, 1, D(".4")]
+        from models import PlacementPrintJob, FactoryProductionRun
+        from services.production_runs import records
+        assert db.scalar(select(PlacementPrintJob).where(PlacementPrintJob.production_task_id==task_id)).status == "pending"
+        assert len(set(l.run_id for l in lots)) == 1 and lots[0].run_id
+        run = records(db,db.get(ProductionTask,task_id))[0]
+        assert run["received"] == D("2.4")
+        assert sum(i["consumed"] for i in run["inputs"]) == D("2.4")
+        assert len(run["lots"]) == 3
         if disposition == "rework":
             assert [i["ticket"] for i in lots[-1].sources] == [second.id]
         assert db.scalar(select(Inventory).where(Inventory.product_id == product.id)).quantity == 0
@@ -126,6 +134,9 @@ def test_weighed_receipt_release_quarantine_return_and_close(disposition):
                     location="待检区", attachment_id=attachment("factory_rework", tail.id, keeper)), db, keeper)
                 successor = db.scalar(select(FactoryLot).where(FactoryLot.parent_lot_id == tail.id))
                 assert successor.batch_no != tail.batch_no
+                run=records(db,db.get(ProductionTask,task_id))[0]
+                assert sum(i["consumed"] for i in run["inputs"]) == D("2.4")
+                assert run["rework_received"] == D(".39")
                 tail = successor
             qc = db.get(QualityTask, tail.quality_task_id)
             create_inspection(InspectionCreate(quality_task_id=qc.id, inspected_quantity=tail.quantity,

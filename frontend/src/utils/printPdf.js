@@ -18,6 +18,7 @@ function printPath(kind, orderId) {
   if (kind === 'placement') return `/api/printing/placement-orders/${orderId}.pdf`
   if (kind === 'shipment') return `/api/printing/shipment-orders/${orderId}.pdf`
   if (kind === 'production-demand') return `/api/printing/production-demands/${orderId}.pdf`
+  if (kind === 'production-task') return `/api/printing/production-tasks/${orderId}.pdf`
   throw new Error('不支持的打印单据类型')
 }
 
@@ -26,6 +27,7 @@ function printLabel(kind) {
   if (kind === 'placement') return '置货单'
   if (kind === 'shipment') return '发货单'
   if (kind === 'production-demand') return '生产补货需求单'
+  if (kind === 'production-task') return '生产任务单'
   return '业务单据'
 }
 

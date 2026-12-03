@@ -94,7 +94,7 @@ def _finished_warehouse(db: Session) -> Warehouse:
 
 
 
-_PROD_TASK_NON_RESERVING = {"completed", "cancelled", "scrapped", "partially_scrapped", "reworked", "rework_pending"}
+_PROD_TASK_NON_RESERVING = {"completed", "cancelled", "scrapped", "partially_scrapped", "reworked", "rework_pending", "legacy_archived"}
 
 
 def _batch_max_producible_map(db: Session, product_ids: list[int]) -> dict[int, Decimal]:
@@ -495,7 +495,7 @@ def list_tasks(
     db: Session = Depends(get_db),
 ):
     completed_statuses = ["completed", "cancelled", "scrapped", "partially_scrapped", "reworked"]
-    task_filters = []
+    task_filters = [ProductionTask.status != "legacy_archived"]
     if legacy_only:
         task_filters.append(ProductionTask.source_type.in_(["manual", "sales_order", "routine_plan", "fulfillment_demand", "rework"]))
         task_filters.append(func.coalesce(ProductionTask.ext_json["factory_flow"].as_boolean(), False) == False)

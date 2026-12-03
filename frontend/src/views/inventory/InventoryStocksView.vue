@@ -185,6 +185,7 @@
       <template v-if="batchRecord">
         <el-alert v-if="batchRecord.assumed" type="warning" :closable="false" :title="batchRecord.source" />
         <el-alert v-if="batchRecord.unit_weight_unknown" type="info" :closable="false" title="原计量单位未注明重量，本批按库存结余登记，未按吨拆分。" />
+        <p v-if="batchRecord.run_no">日生产记录 {{ batchRecord.run_no }}</p>
         <p><strong>{{ batchRecord.batch_no }}</strong> · {{ batchRecord.product }} · {{ batchRecord.status }}</p>
         <p>规格 {{ batchRecord.specification || '未记录' }} · 包装 {{ batchRecord.packaging }} · 等级 {{ batchRecord.grade }}</p>
         <p>生产日期 {{ batchRecord.production_date || '未记录' }} · 生产人 {{ batchRecord.worker || '未记录' }} · 编号 {{ batchRecord.worker_no || '未记录' }}</p>

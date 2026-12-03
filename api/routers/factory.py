@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session, joinedload
 from database import get_db
 from dependencies import get_current_user
 from models import (FactoryLot, FactoryMaterialTicket as Ticket, InventoryTransaction, ProductionTask,
-                    SalesOrder, User, Product, Warehouse, InventoryBatch, InventoryOperationRequest, PurchaseReceipt, PurchaseOrder, QualityTask, Attachment)
+                    SalesOrder, User, Product, Warehouse, InventoryBatch, InventoryOperationRequest, PurchaseReceipt, PurchaseOrder, QualityTask, Attachment, PlacementPrintJob)
 from responses import api_response
 from services import factory_batches as flow
 from services.core import write_operation_log
@@ -117,8 +117,9 @@ def list_tasks(db: DB, user: Actor, search: str = "", closed: bool = False, appr
         rights = access_cache[key]
         if not (rights["supervisor"] if approvals else any(rights.values())):
             continue
-        found.append(dict(id=task.id, task_no=task.task_no, product=task.product.name,
-                          expected=task.planned_quantity, produced=task.produced_quantity, status=task.status, **meta))
+        job = db.scalar(select(PlacementPrintJob).where(PlacementPrintJob.production_task_id == task.id))
+        found.append(dict(id=task.id, task_no=task.task_no, product=task.product.name, print_status=job.status if job else "printed" if meta.get("production_printed_at") else "not_queued",
+                          expected=task.planned_quantity, produced=task.produced_quantity, status=task.status, **meta, rights=rights))
     return api_response(data=found)
 
 
@@ -170,7 +171,8 @@ def detail(task_id: int, db: DB, user: Actor):
                             status=lot.status, grade=lot.grade, location=lot.location, staging=lot.staging_location,
                             stock=[dict(warehouse=w, quantity=q) for w, q in balances], sources=sources, movements=destinations, attachment_id=lot.receipt_attachment_id,
                             quality_id=lot.quality_task_id, disposition=lot.disposition))
-    return api_response(data=dict(materials=materials, tickets=material_tickets, lots=batches, rights=rights,
+    from services.production_runs import records
+    return api_response(data=dict(materials=materials, tickets=material_tickets, lots=batches, rights=rights, runs=records(db, task),
                                   notes=task.notes, warehouse=task.warehouse.name))
 
 
@@ -265,7 +267,9 @@ def rework_receipt(task_id: int, ident: int, p: ReworkReceipt, db: DB, user: Act
     prefix, seq = flow.batch_sequence(db, task)
     number = f"{prefix}{seq + 1:03d}"
     qc = flow.quality_task(db, task, number, user)
-    db.add(FactoryLot(task_id=task.id, parent_lot_id=parent.id, batch_no=number, quality_task_id=qc.id,
+    from services.production_runs import ensure_run
+    run = ensure_run(db, task)
+    db.add(FactoryLot(task_id=task.id, run_id=run.id, parent_lot_id=parent.id, batch_no=number, quality_task_id=qc.id,
                       received_by=user.id, receipt_attachment_id=p.attachment_id, quantity=p.quantity,
                       material_cost=(parent.material_cost * remaining / parent.quantity).quantize(flow.QUANTUM),
                       sources=parent.sources, location=p.location.strip() or "待检区", staging_location=p.location.strip() or "待检区", status="testing"))

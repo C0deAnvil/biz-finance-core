@@ -1068,10 +1068,12 @@ class PlacementPrintAgent(TimestampMixin, Base):
 
 class PlacementPrintJob(TimestampMixin, Base):
     __tablename__ = "placement_print_jobs"
-    __table_args__ = (UniqueConstraint("queue_id", "document_kind", name="uq_print_job_queue_kind"),)
+    __table_args__ = (UniqueConstraint("queue_id", "document_kind", name="uq_print_job_queue_kind"),
+                      UniqueConstraint("production_task_id", "document_kind", name="uq_print_job_production_kind"),)
 
     id = Column(Integer, primary_key=True)
-    queue_id = Column(Integer, ForeignKey("inventory_dispatch_queues.id"), nullable=False)
+    queue_id = Column(Integer, ForeignKey("inventory_dispatch_queues.id"), nullable=True)
+    production_task_id = Column(Integer, ForeignKey("production_tasks.id"), nullable=True)
     document_kind = Column(String(20), nullable=False, default="placement", server_default="placement")
     status = Column(String(20), nullable=False, default="pending")
     attempts = Column(Integer, nullable=False, default=0)
@@ -1631,11 +1633,23 @@ class FactoryMaterialTicket(TimestampMixin, Base):
     note = Column(Text)
 
 
+class FactoryProductionRun(TimestampMixin, Base):
+    __tablename__ = "factory_production_runs"
+    __table_args__ = (UniqueConstraint("task_id", "production_date", name="uq_factory_run_task_date"),)
+
+    id = Column(Integer, primary_key=True)
+    run_no = Column(String(80), nullable=False, unique=True)
+    task_id = Column(Integer, ForeignKey("production_tasks.id"), nullable=False, index=True)
+    production_date = Column(Date, nullable=False)
+    snapshot = Column(JSON, nullable=False)
+
+
 class FactoryLot(TimestampMixin, Base):
     __tablename__ = "factory_lots"
 
     id = Column(Integer, primary_key=True)
     task_id = Column(Integer, ForeignKey("production_tasks.id"), nullable=False, index=True)
+    run_id = Column(Integer, ForeignKey("factory_production_runs.id"), nullable=True, index=True)
     parent_lot_id = Column(Integer, ForeignKey("factory_lots.id"))
     batch_no = Column(String(80), nullable=False, unique=True)
     quality_task_id = Column(Integer, ForeignKey("quality_tasks.id"), nullable=False, unique=True)

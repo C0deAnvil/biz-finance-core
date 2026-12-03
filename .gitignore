@@ -74,3 +74,7 @@ docs/旧员工到新账号映射_*.csv
 !old_data/export_from_sqlserver.sql
 !old_data/export_from_sqlserver.bat
 !old_data/inspect_export.py
+
+# Local business backups and generated production print previews
+output/backups/
+tmp/production-task-preview.*

@@ -166,7 +166,7 @@ def agent_environment(sumatra_path, printer_name, server_url="", token="", poll_
 class PlacementPrintDesktop(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("业财系统 · 仓库作业单自动打印")
+        self.title("业财系统 · 业务单据自动打印")
         self.geometry("780x620")
         self.minsize(720, 570)
         try:
@@ -256,7 +256,7 @@ class PlacementPrintDesktop(tk.Tk):
         ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(10, 0))
         ttk.Label(
             form,
-            text="先试打匿名示例单。确认 A5 横向出纸后，再连接服务器自动领取置货单和发货单。",
+            text="先试打匿名示例单。确认 A5 横向出纸后，再连接服务器领取置货单、发货单及 A4 纵向生产任务单。",
             wraplength=680,
         ).grid(row=8, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
@@ -421,7 +421,7 @@ class PlacementPrintDesktop(tk.Tk):
         self.user_stopping = False
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
-        self._append("正在领取一次打印任务……" if once else "自动打印已启动，等待新的置货单或发货单……")
+        self._append("正在领取一次打印任务……" if once else "自动打印已启动，等待新的置货单、发货单或生产任务单……")
 
         def monitor():
             if log_path:

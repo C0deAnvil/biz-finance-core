@@ -265,13 +265,22 @@ def _wait_for_windows_spooler(printer_name, original_job_ids):
     return "submitted_only"
 
 
-def submit_pdf_to_printer(pdf_path):
+def submit_pdf_to_printer(pdf_path, document_kind=None):
     """Submit one PDF and return the strongest available completion evidence."""
     pdf_path = Path(pdf_path)
     if not pdf_path.is_file() or pdf_path.open("rb").read(5) != b"%PDF-":
         raise RuntimeError("试打印文件不存在或不是 PDF")
     configured_command = print_command()
     executable = Path(configured_command[0])
+    if document_kind == "production" and executable.name.casefold() == "sumatrapdf.exe":
+        configured_command = list(configured_command)
+        if "-print-settings" in configured_command:
+            index = configured_command.index("-print-settings") + 1
+            options = [v for v in configured_command[index].split(",")
+                       if v.lower() not in {"landscape","portrait"} and not v.lower().startswith("paper=")]
+            configured_command[index] = ",".join(["paper=A4","portrait",*options])
+        else:
+            configured_command[1:1] = ["-print-settings","paper=A4,portrait,fit"]
     if sys.platform == "win32" and executable.name.casefold() == "sumatrapdf.exe":
         if not any((executable.parent / name).is_file() for name in ("libmupdf.dll", "libsumatrapdf.dll")):
             raise RuntimeError("所选 SumatraPDF.exe 缺少配套打印引擎 DLL，可能是改名后的安装包；请改用安装目录中的程序")
@@ -333,16 +342,16 @@ def print_job(job):
         raise RuntimeError("服务器没有返回 PDF")
     with tempfile.TemporaryDirectory(prefix="yecai-print-") as folder:
         document_kind = job.get("document_kind") or "placement"
-        pdf_path = Path(folder) / f"{document_kind}-{job['order_id']}.pdf"
+        pdf_path = Path(folder) / f"{document_kind}-{job.get('production_task_id') or job.get('order_id') or job['id']}.pdf"
         pdf_path.write_bytes(pdf_bytes)
-        return submit_pdf_to_printer(pdf_path)
+        return submit_pdf_to_printer(pdf_path, document_kind=document_kind)
 
 
 def run_once(*, recover_failed=False):
     job = request(
         "/api/printing/agent/jobs/claim",
         method="POST",
-        data={"recover_failed": bool(recover_failed)},
+        data={"recover_failed": bool(recover_failed), "document_kinds": [v.strip() for v in os.getenv("YECAI_PRINT_DOCUMENT_KINDS", "placement,shipment,production").split(",") if v.strip()]},
     )
     if not job:
         return None
@@ -367,7 +376,7 @@ def run_once(*, recover_failed=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="仓库置货单/发货单本地自动打印客户端")
+    parser = argparse.ArgumentParser(description="置货单/发货单/生产任务单本地自动打印客户端")
     parser.add_argument("--test-print", metavar="PDF", help="只打印本地 PDF，不连接服务器或使用认证码")
     parser.add_argument("--once", action="store_true", help="只领取一次任务，便于本地调试")
     args = parser.parse_args(argv)
@@ -389,7 +398,7 @@ def main(argv=None):
     if args.once:
         try:
             if run_once(recover_failed=True) is None:
-                print("当前没有待自动打印的置货单或发货单。", flush=True)
+                print("当前没有待自动打印的业务单据。", flush=True)
         except PrintAgentHTTPError as exc:
             if exc.status_code in {401, 403}:
                 raise SystemExit(
