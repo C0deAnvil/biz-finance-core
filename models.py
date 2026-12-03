@@ -781,6 +781,9 @@ class InventoryBatch(TimestampMixin, Base):
     source_type = Column(String(50), nullable=True)
     source_id = Column(Integer, nullable=True)
 
+    # Opening-balance provenance and warehouse-specific location; never changes stock totals.
+    detail_json = Column(JSON, nullable=True, default=dict)
+
 
 class InventoryTransaction(TimestampMixin, Base):
     __tablename__ = "inventory_transactions"

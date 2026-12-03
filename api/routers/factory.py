@@ -59,13 +59,13 @@ class Receipt(BaseModel):
     confirmation: Qty
     inputs: dict[int, Qty] = Field(default_factory=dict)
     lot_inputs: list[dict[int, Qty]] | None = Field(None, min_length=1, max_length=1000)
-    location: Location
+    location: str = Field("待检区", max_length=120)
     kg_per_unit: Qty | None = None
     attachment_id: int
 
 
 class Movement(BaseModel):
-    location: Location
+    location: str = Field("", max_length=120)
     quantity: Decimal = Field(ge=0, decimal_places=4)
 
 
@@ -249,7 +249,7 @@ def dispose(task_id: int, ident: int, p: Disposition, db: DB, user: Actor):
 class ReworkReceipt(BaseModel):
     quantity: Qty
     confirmation: Qty
-    location: Location
+    location: str = Field("待检区", max_length=120)
     attachment_id: int
 
 
@@ -268,7 +268,7 @@ def rework_receipt(task_id: int, ident: int, p: ReworkReceipt, db: DB, user: Act
     db.add(FactoryLot(task_id=task.id, parent_lot_id=parent.id, batch_no=number, quality_task_id=qc.id,
                       received_by=user.id, receipt_attachment_id=p.attachment_id, quantity=p.quantity,
                       material_cost=(parent.material_cost * remaining / parent.quantity).quantize(flow.QUANTUM),
-                      sources=parent.sources, location=p.location, staging_location=p.location, status="testing"))
+                      sources=parent.sources, location=p.location.strip() or "待检区", staging_location=p.location.strip() or "待检区", status="testing"))
     parent.status = "reworked"
     task.scrap_quantity += remaining - p.quantity
     return finish(db, task, user, "factory_rework_receipt", {"batch": number, "parent": parent.batch_no})

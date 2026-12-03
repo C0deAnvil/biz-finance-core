@@ -70,9 +70,9 @@ router = APIRouter(prefix="/inventory", tags=["inventory"])
 
 
 @router.get("/stocks/{stock_id}/batches")
-def stock_batches(stock_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def stock_batches(stock_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db), include_empty: bool = False):
     from models import FactoryLot, InventoryBatch
-    from services.sales_batches import reserved
+    from services.inventory_batch_details import batch_record
     stock = db.get(Inventory, stock_id)
     if stock is None:
         raise HTTPException(404, "库存记录不存在")
@@ -83,15 +83,11 @@ def stock_batches(stock_id: int, current_user: User = Depends(get_current_user),
         InventoryBatch.product_id == stock.product_id,
         InventoryBatch.material_id == stock.material_id,
         InventoryBatch.packaging_config_id == stock.packaging_config_id,
-        InventoryBatch.quantity > 0,
+        InventoryBatch.quantity >= 0 if include_empty else InventoryBatch.quantity > 0,
     ).order_by(InventoryBatch.batch_no)).all()
     result = []
     for batch in batches:
-        lot = db.scalar(select(FactoryLot).where(FactoryLot.batch_no == batch.batch_no)) if stock.product_id else None
-        held = reserved(db, stock.warehouse_id, stock.product_id, batch.batch_no) if stock.product_id else Decimal(0)
-        result.append(dict(batch_no=batch.batch_no, quantity=batch.quantity, reserved=held,
-                           available=max(batch.quantity-held, Decimal(0)), grade=batch.quality_grade,
-                           location=lot.location if lot and lot.moved_by and db.get(ProductionTask, lot.task_id).warehouse_id == stock.warehouse_id else None))
+        result.append(batch_record(db, stock, batch=batch))
     unbatched = stock.quantity - sum((b.quantity for b in batches), Decimal(0))
     staging = []
     if stock.product_id:
@@ -99,13 +95,72 @@ def stock_batches(stock_id: int, current_user: User = Depends(get_current_user),
             ProductionTask.product_id == stock.product_id, ProductionTask.warehouse_id == stock.warehouse_id,
             FactoryLot.status.in_(["testing", "putaway", "isolate", "isolated", "reworking"]),
         )).all()
-        labels = {"testing": "待检", "putaway": "合格待上架", "isolate": "待隔离", "isolated": "不合格区", "reworking": "待返工"}
-        staging = [dict(batch_no=lot.batch_no, quantity=lot.quantity-lot.sample_quantity,
-                        status=labels[lot.status], grade=lot.grade, location=lot.location) for lot in pending]
+        staging = [batch_record(db, stock, lot=lot) for lot in pending]
     return api_response(data=dict(quantity=stock.quantity, reserved=stock.reserved_quantity,
+                                  stock_id=stock.id, product=stock.product.name if stock.product else stock.material.name if stock.material else stock.packaging_config.packaging_name,
                                   unit=stock.product.unit if stock.product else stock.material.unit if stock.material else "个",
                                   unbatched_quantity=max(unbatched, Decimal(0)), batch_difference=min(unbatched, Decimal(0)),
                                   batches=result, staging=staging))
+
+
+@router.get("/stocks/{stock_id}/batch-record")
+def stock_batch_record(stock_id: int, batch_no: str = Query(max_length=80),
+                       current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from models import InventoryBatch, FactoryLot
+    from services.inventory_batch_details import batch_record
+    stock = db.get(Inventory, stock_id)
+    if stock is None:
+        raise HTTPException(404, "库存记录不存在")
+    if not warehouse_in_scope(db, current_user, stock.warehouse_id):
+        raise HTTPException(403, "无权查看该仓库")
+    batch = db.scalar(select(InventoryBatch).where(
+        InventoryBatch.warehouse_id == stock.warehouse_id, InventoryBatch.product_id == stock.product_id,
+        InventoryBatch.material_id == stock.material_id, InventoryBatch.packaging_config_id == stock.packaging_config_id,
+        InventoryBatch.batch_no == batch_no))
+    lot = db.scalar(select(FactoryLot).join(ProductionTask).where(
+        ProductionTask.warehouse_id == stock.warehouse_id, ProductionTask.product_id == stock.product_id,
+        FactoryLot.batch_no == batch_no)) if stock.product_id else None
+    if not batch and not lot:
+        raise HTTPException(404, "该仓库没有此批次")
+    return api_response(data=batch_record(db, stock, batch=batch, lot=lot, include_history=True))
+
+
+class BatchLocationUpdate(BaseModel):
+    location: str = Field("", max_length=120)
+
+
+@router.post("/stocks/{stock_id}/batches/{batch_id}/location")
+def update_batch_location(stock_id: int, batch_id: int, payload: BatchLocationUpdate,
+                          current_user: User = Depends(require_roles("inventory", "inventory_super", "system_admin")),
+                          db: Session = Depends(get_db)):
+    from models import InventoryBatch, FactoryLot
+    stock = db.scalar(select(Inventory).where(Inventory.id == stock_id).with_for_update())
+    if not stock:
+        raise HTTPException(404, "库存记录不存在")
+    if not warehouse_in_scope(db, current_user, stock.warehouse_id):
+        raise HTTPException(403, "无权操作该仓库")
+    batch = db.scalar(select(InventoryBatch).where(InventoryBatch.id == batch_id,
+        InventoryBatch.warehouse_id == stock.warehouse_id, InventoryBatch.product_id == stock.product_id,
+        InventoryBatch.material_id == stock.material_id, InventoryBatch.packaging_config_id == stock.packaging_config_id,
+    ).with_for_update())
+    if not batch:
+        raise HTTPException(404, "批次不存在")
+    before = (batch.detail_json or {}).get("location")
+    location = payload.location.strip()
+    if location == "待检区":
+        raise HTTPException(409, "正式库存不能登记为待检区，请使用质检或隔离流程")
+    batch.detail_json = {**(batch.detail_json or {}), "location": location}
+    lot = db.scalar(select(FactoryLot).join(ProductionTask).where(
+        FactoryLot.batch_no == batch.batch_no, ProductionTask.product_id == stock.product_id,
+        ProductionTask.warehouse_id == stock.warehouse_id).with_for_update()) if stock.product_id else None
+    if lot:
+        before = lot.location
+        lot.location = location
+    write_operation_log(db, user_id=current_user.id, module="inventory", action="update_batch_location",
+        content=f"{batch.batch_no} 库位调整", before_data={"location": before},
+        after_data={"stock_id": stock.id, "batch_id": batch.id, "location": location})
+    db.commit()
+    return api_response(data={"location": location})
 
 
 class InventoryCostAdjustmentPayload(BaseModel):

@@ -1,5 +1,6 @@
 ﻿<template>
   <div class="page-stack">
+    <FactoryBatchWork v-if="canConfirmProduction" title="生产核对入库" @changed="load" />
     <el-row :gutter="12" class="summary-row">
       <el-col :span="6"><el-card shadow="hover"><div class="summary-label">本页库存条目</div><div class="summary-value">{{ filteredRows.length }}</div></el-card></el-col>
       <el-col :span="6"><el-card shadow="hover"><div class="summary-label">本页库存金额</div><div class="summary-value">{{ formatNumber(summary.inventoryAmount) }}</div></el-card></el-col>
@@ -99,7 +100,7 @@
         <el-table-column label="操作" width="330" fixed="right">
           <template #default="scope">
             <el-button size="small" text type="primary" @click="openTransactions(scope.row)">查看流水</el-button>
-            <el-button v-if="scope.row.id > 0" size="small" text type="primary" @click="openBatches(scope.row)">批次明细</el-button>
+            <el-button v-if="scope.row.id > 0" size="small" text type="primary" @click="openBatches(scope.row)">详情</el-button>
             <el-button v-if="canAuditReservations && scope.row.id > 0 && scope.row.item_type === 'product'" size="small" text type="primary" @click="openReservations(scope.row)">占货明细</el-button>
             <el-button v-if="canAdjustCost && scope.row.id > 0" size="small" text type="warning" @click="openCostAdjustment(scope.row)">成本调整</el-button>
           </template>
@@ -147,18 +148,25 @@
       </template>
       <template #footer><el-button @click="reservationsVisible=false">关闭</el-button><el-button :loading="reservationBusy" :disabled="reservationReason.length < 3" @click="reconcileReservations">按有效单据核对占货</el-button></template>
     </el-dialog>
-    <el-dialog v-model="batchesVisible" title="库存批次明细" width="800px">
+    <el-dialog v-model="batchesVisible" title="库存详情与批次" width="min(1300px, 96vw)">
       <template v-if="batchDetail">
-        <p>计量单位 {{ batchDetail.unit }}</p>
+        <p>{{ batchDetail.product }} · 计量单位 {{ batchDetail.unit }}</p>
+        <el-input v-model="batchSearch" clearable placeholder="搜索批号、包装、等级、工人或库位" /><el-switch v-model="batchIncludeEmpty" active-text="显示已出完批次" @change="reloadBatches" />
         <el-alert v-if="Number(batchDetail.batch_difference) < 0" type="error" :closable="false" title="历史批次合计超过实有库存，请核对历史出入库和盘点记录。" />
         <p>正式入库总量 {{ batchDetail.quantity }} · 已占用 {{ batchDetail.reserved }} · 历史未分批数量 {{ batchDetail.unbatched_quantity }}</p>
-        <el-table :data="batchDetail.batches">
+        <el-table :data="filteredBatches">
           <el-table-column prop="batch_no" label="批号" min-width="180" />
           <el-table-column prop="grade" label="质量等级" />
           <el-table-column prop="quantity" label="在库数量" />
           <el-table-column prop="reserved" label="批次锁定" />
           <el-table-column prop="available" label="批次可用" />
-          <el-table-column prop="location" label="最近上架位置" />
+          <el-table-column prop="packaging" label="包装" min-width="140" />
+          <el-table-column prop="specification" label="规格" min-width="140" />
+          <el-table-column prop="production_date" label="生产日期" width="115" />
+          <el-table-column label="生产人" min-width="130"><template #default="scope">{{ scope.row.worker || '未记录' }}（{{ scope.row.worker_no || '未记录' }}）</template></el-table-column>
+          <el-table-column label="核对入库时间" min-width="165"><template #default="scope">{{ formatDateTime(scope.row.received_at) }}</template></el-table-column>
+          <el-table-column prop="location" label="存放位置" min-width="130" />
+          <el-table-column label="操作" fixed="right" width="145"><template #default="scope"><el-button text type="primary" @click="openBatchRecord(scope.row)">档案</el-button><el-button v-if="canConfirmProduction" text @click="editBatchLocation(scope.row)">库位</el-button></template></el-table-column>
         </el-table>
         <template v-if="batchDetail.staging?.length">
           <p>待检、待上架及隔离中的生产批次</p>
@@ -168,8 +176,25 @@
             <el-table-column prop="grade" label="等级" />
             <el-table-column prop="quantity" label="实存数量" />
             <el-table-column prop="location" label="位置" />
+            <el-table-column label="操作"><template #default="scope"><el-button text type="primary" @click="openBatchRecord(scope.row)">档案与质检</el-button></template></el-table-column>
           </el-table>
         </template>
+      </template>
+    </el-dialog>
+    <el-dialog v-model="batchRecordVisible" title="批次档案与流转记录" width="min(980px, 94vw)" append-to-body>
+      <template v-if="batchRecord">
+        <el-alert v-if="batchRecord.assumed" type="warning" :closable="false" :title="batchRecord.source" />
+        <el-alert v-if="batchRecord.unit_weight_unknown" type="info" :closable="false" title="原计量单位未注明重量，本批按库存结余登记，未按吨拆分。" />
+        <p><strong>{{ batchRecord.batch_no }}</strong> · {{ batchRecord.product }} · {{ batchRecord.status }}</p>
+        <p>规格 {{ batchRecord.specification || '未记录' }} · 包装 {{ batchRecord.packaging }} · 等级 {{ batchRecord.grade }}</p>
+        <p>生产日期 {{ batchRecord.production_date || '未记录' }} · 生产人 {{ batchRecord.worker || '未记录' }} · 编号 {{ batchRecord.worker_no || '未记录' }}</p>
+        <p>核对入库 {{ formatDateTime(batchRecord.received_at) }} · 正式入库 {{ formatDateTime(batchRecord.putaway_at) }}</p>
+        <p>在库 {{ batchRecord.quantity }} {{ batchRecord.unit }} · 库位 {{ batchRecord.location || '未填写' }} · 最近出库 {{ formatDateTime(batchRecord.last_outbound_at) }}</p>
+        <p v-if="batchRecord.receipt_attachment_id"><a :href="'/api/files/'+batchRecord.receipt_attachment_id" target="_blank">查看纸质入库核算单</a></p>
+        <p>质检任务 {{ batchRecord.quality_no || '无历史质检记录' }}</p>
+        <el-table :data="batchRecord.inspections"><el-table-column prop="grade" label="等级" /><el-table-column prop="result" label="检测结果" /><el-table-column prop="summary" label="检测说明" /><el-table-column label="检测时间"><template #default="scope">{{ formatDateTime(scope.row.inspected_at) }}</template></el-table-column></el-table>
+        <p><a v-for="doc in batchRecord.reports" :key="doc.id" :href="'/api/files/'+doc.id" target="_blank" style="margin-right:12px">{{ doc.name }}</a></p>
+        <el-table :data="batchRecord.movements"><el-table-column prop="document" label="流水单号" min-width="175" /><el-table-column label="业务类型"><template #default="scope">{{ transactionTypeLabel(scope.row.type) }}</template></el-table-column><el-table-column prop="quantity" label="数量" /><el-table-column label="时间"><template #default="scope">{{ formatDateTime(scope.row.created_at) }}</template></el-table-column></el-table>
       </template>
     </el-dialog>
     <el-dialog v-model="sampleReceiveVisible" title="供应商样品接收与初筛" width="620px">
@@ -528,6 +553,9 @@ import { get, post } from '../../api/client'
 import AppPagination from '../../components/AppPagination.vue'
 import DelayedActionButton from '../../components/DelayedActionButton.vue'
 import PageSection from '../../components/PageSection.vue'
+import FactoryBatchWork from '../../components/FactoryBatchWork.vue'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
+import 'element-plus/es/components/message-box/style/css'
 import AttachmentUploader from '../../components/AttachmentUploader.vue'
 import { useAuthStore } from '../../stores/auth'
 import { exportRowsToCsv } from '../../utils/export'
@@ -569,11 +597,37 @@ async function reconcileReservations(){
     ElMessage.success('占货核对完成')
   }catch(error){ElMessage.error(error.message)}finally{reservationBusy.value=false}
 }
+const canConfirmProduction = computed(()=>(auth.isRole('inventory') || auth.isRole('system_admin')))
+const batchSearch = ref('')
+const batchIncludeEmpty = ref(false)
+const batchRecordVisible=ref(false), batchRecord=ref(null)
+const filteredBatches = computed(()=>(batchDetail.value?.batches || []).filter(b=>!batchSearch.value || [b.batch_no,b.packaging,b.grade,b.worker,b.worker_no,b.location].some(v=>String(v || '').toLowerCase().includes(batchSearch.value.toLowerCase()))))
+async function openBatchRecord(row) {
+  try {
+    batchRecord.value=await get('/api/inventory/stocks/'+batchDetail.value.stock_id+'/batch-record?batch_no='+encodeURIComponent(row.batch_no),{force:true})
+    batchRecordVisible.value=true
+  } catch(e) { ElMessage.error(e.message) }
+}
+async function editBatchLocation(row) {
+  try {
+    const {value}=await ElMessageBox.prompt('填写当前实际存放位置（选填），系统会记录此次修改。','修改批次库位',{inputValue:row.location || ''})
+    await post('/api/inventory/stocks/'+batchDetail.value.stock_id+'/batches/'+row.id+'/location',{location:value || ''})
+    await openBatches({id:batchDetail.value.stock_id})
+    ElMessage.success('库位已更新')
+  } catch(e) { if(e?.message) ElMessage.error(e.message) }
+}
 const batchesVisible = ref(false)
 const batchDetail = ref(null)
+async function reloadBatches() {
+  if(!batchDetail.value?.stock_id) return
+  batchDetail.value=await get('/api/inventory/stocks/'+batchDetail.value.stock_id+'/batches?include_empty='+batchIncludeEmpty.value,{force:true})
+}
 async function openBatches(row) {
-  batchDetail.value = await get('/api/inventory/stocks/'+row.id+'/batches', {force:true})
-  batchesVisible.value = true
+  try {
+    batchSearch.value=''
+    batchDetail.value = await get('/api/inventory/stocks/'+row.id+'/batches?include_empty='+batchIncludeEmpty.value, {force:true})
+    batchesVisible.value = true
+  } catch(e) { ElMessage.error(e.message) }
 }
 const sampleReceiveVisible = ref(false)
 const sampleReceiveSubmitting = ref(false)

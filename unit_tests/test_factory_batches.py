@@ -108,6 +108,14 @@ def test_weighed_receipt_release_quarantine_return_and_close(disposition):
         after_quality = stock_batches(stock.id, keeper, db)["data"]
         assert sum(batch["quantity"] for batch in after_quality["batches"]) == 2
         assert after_quality["staging"][0]["status"] == "不合格区"
+        from api.routers.inventory.stocks import stock_batch_record, update_batch_location, BatchLocationUpdate
+        archive = stock_batch_record(stock.id, lots[0].batch_no, keeper, db)["data"]
+        assert archive["worker_no"] == str(worker.id) and archive["grade"] == "优级品"
+        assert len(archive["reports"]) == 1 and len(archive["inspections"]) == 1
+        assert archive["receipt_attachment_id"] == lots[0].receipt_attachment_id
+        batch_id = next(b["id"] for b in after_quality["batches"] if b["batch_no"] == lots[0].batch_no)
+        update_batch_location(stock.id, batch_id, BatchLocationUpdate(location="B排"), keeper, db)
+        assert lots[0].location == "B排" and stock.quantity == 2
         with pytest.raises(HTTPException, match="批次余量"):
             apply_inventory_change(db, warehouse_id=wh.id, product_id=product.id, quantity=D(-1), transaction_type="sales_outbound")
         factory.dispose(task_id, lots[-1].id, Disposition(decision=disposition, reason="检验不合格"), db, manager)

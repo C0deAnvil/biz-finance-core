@@ -4,7 +4,7 @@ from decimal import Decimal
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from models import InventoryBatch, InventoryDispatchQueue, SalesBatchAllocation, SalesOrder, SalesOrderItem
+from models import FactoryLot, ProductionTask, InventoryBatch, InventoryDispatchQueue, SalesBatchAllocation, SalesOrder, SalesOrderItem
 from services.core import apply_inventory_change, ensure_inventory_record
 
 ZERO = Decimal(0)
@@ -41,6 +41,16 @@ def choices(db, warehouse_id, product_id):
          "grade": batch.quality_grade}
         for batch in batches
     ]
+    lots = {lot.batch_no: (lot, ext or {}, wh) for lot, ext, wh in db.execute(
+        select(FactoryLot, ProductionTask.ext_json, ProductionTask.warehouse_id).join(ProductionTask).where(
+            ProductionTask.product_id == product_id,
+            FactoryLot.batch_no.in_([b.batch_no for b in batches])))} if batches else {}
+    for batch, row in zip(batches, result):
+        meta = batch.detail_json or {}
+        lot, task_meta, wh = lots.get(batch.batch_no, (None, {}, None))
+        row.update(location=meta.get("location", lot.location if lot and wh == warehouse_id else ""),
+                   packaging=task_meta.get("packaging") or meta.get("packaging"),
+                   production_date=meta.get("production_date") or (lot.created_at.date().isoformat() if lot else None))
     unbatched = stock.quantity - sum((batch.quantity for batch in batches), ZERO)
     if unbatched > 0:
         result.append({"batch_no": None, "quantity": max(unbatched - reserved(db, warehouse_id, product_id, None), ZERO), "grade": None})

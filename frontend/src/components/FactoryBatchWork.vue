@@ -1,5 +1,5 @@
 <template>
-  <PageSection v-if="!approvals || rows.length" :title="approvals ? '生产待审批' : '生产任务'">
+  <PageSection v-if="!approvals || rows.length" :title="approvals ? '生产待审批' : title">
     <template #actions><slot name="actions" /></template>
     <form class="filters" @submit.prevent="load">
       <input v-model.trim="search" aria-label="查找任务或批号" placeholder="任务号、产品、工人或原料／成品批号" />
@@ -48,7 +48,7 @@
         <label v-if="['rework','receipt','issue','return','post','move'].includes(action)">本次数量 {{ ['receipt','move','rework'].includes(action)?task.unit:'' }}
           <input v-model="f.quantity" type="number" step="0.0001" :min="action==='move'?0:0.0001" required /></label>
         <template v-if="['receipt','rework'].includes(action)"><label>再次独立填写实收数量<input v-model="f.confirmation" type="number" step="0.0001" required /></label>
-          <label v-if="action==='receipt' && !['kg','千克','公斤','吨','t','克','g'].includes(task.unit.toLowerCase())">每库存单位净重（公斤）<input v-model="f.kg_per_unit" type="number" min=".0001" step=".0001" required /></label>
+          <label v-if="action==='receipt' && !weightPerUnit(task.unit)">每库存单位净重（公斤）<input v-model="f.kg_per_unit" type="number" min=".0001" step=".0001" required /></label>
           <template v-if="action==='receipt'">
             <label v-if="lotCount>1"><select v-model="f.byLot"><option :value="true">逐批登记实际耗料</option><option :value="false">同一锅混料，按批次实重分摊</option></select></label>
             <fieldset v-for="n in f.byLot ? lotCount : 1" :key="n"><legend>{{ f.byLot ? '第 '+n+' 批用料' : '本次混料总用量' }}</legend>
@@ -57,7 +57,7 @@
             </fieldset>
           </template></template>
         <label v-if="action==='post' && target.kind==='issue'">原料实物批号<input v-model.trim="f.batch_no" maxlength="80" required /></label>
-        <label v-if="['receipt','move','rework'].includes(action)">{{ action!=='move'?'待检区位置':target.status==='isolate'?'不合格区库位':'正式入库库位' }}<input v-model.trim="f.location" required maxlength="120" /></label>
+        <label v-if="['receipt','move','rework'].includes(action)">{{ action!=='move'?'待检区位置':target.status==='isolate'?'不合格区库位':'正式入库库位' }}<input v-model.trim="f.location" maxlength="120" placeholder="选填，待检实收默认待检区" /></label>
         <label v-if="['receipt','post','rework'].includes(action)">纸质{{ action==='receipt'?'入库核算单':'出入库单' }}照片或扫描件<input type="file" accept=".jpg,.jpeg,.png,.pdf" @change="selectFile" required /></label>
         <label v-if="action==='dispose'">处置方式<select v-model="f.decision"><option value="reinspect">申请复检</option><option value="rework">安排返工</option><option value="scrap">确认报废</option></select></label>
         <label v-if="action==='close' && task.status==='factory_review'">审核结果<select v-model="f.approve"><option :value="true">同意结案</option><option :value="false">退回核对</option></select></label>
@@ -80,9 +80,11 @@ import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { get, post, upload } from '../api/client'
 import { useAuthStore } from "../stores/auth"
 import PageSection from './PageSection.vue'
+import { weightPerUnit } from '../utils/productionUnits'
 const rows=ref([]), search=ref(''), closed=ref(false), task=ref(null), d=ref(null), visible=ref(false)
 const editing=ref(false), action=ref(''), target=ref({}), f=ref({}), file=ref(null), busy=ref(false), reports=ref([])
-const props=defineProps({approvals:Boolean})
+const props=defineProps({approvals:Boolean,title:{type:String,default:'生产任务'}})
+const emit=defineEmits(['changed'])
 const auth=useAuthStore()
 const base='/api/production/factory'
 const active=computed(()=>task.value?.status==='factory_open')
@@ -90,7 +92,7 @@ const available=computed(()=>d.value?.tickets.filter(t=>Number(t.available)>0) |
 const lotCount=computed(()=>{
   if(action.value!=='receipt') return 0
   const unit=task.value.unit.toLowerCase().trim()
-  const weight=({kg:1,千克:1,公斤:1,吨:1000,t:1000,克:0.001,g:0.001})[unit] || Number(f.value.kg_per_unit)
+  const weight=weightPerUnit(unit) || Number(f.value.kg_per_unit)
   if(!(weight>0 && Number(f.value.quantity)>0)) return 0
   const perLot=Math.floor(1000/weight*10000+1e-8)/10000
   const count=Math.ceil(Number(f.value.quantity)/perLot-1e-10)
@@ -105,7 +107,7 @@ async function open(row){task.value=row; d.value=await get(base+'/'+row.id,{forc
 async function refresh(){await load(); const r=rows.value.find(r=>r.id===task.value.id); if(r) await open(r); else visible.value=false}
 async function start(kind,row={}){
   action.value=kind; target.value=row; file.value=null; reports.value=[]
-  f.value={quantity:kind==='post'?row.requested:kind==='move'?(Number(row.quantity)-Number(row.sample)).toFixed(4):null,usage:{},byLot:true,decision:'reinspect',approve:true,note:''}
+  f.value={quantity:kind==='post'?row.requested:kind==='move'?(Number(row.quantity)-Number(row.sample)).toFixed(4):null,usage:{},byLot:true,decision:'reinspect',approve:true,note:'',location:['receipt','rework'].includes(kind)?'待检区':''}
   editing.value=true
   if(kind==='trace') reports.value=row.reports
 }
@@ -152,6 +154,7 @@ async function submit(){
     }
     if(kind==='move'||kind==='dispose'){path='lots/'+row.id+'/'+kind;data.reason=data.note}
     await post(base+'/'+task.value.id+'/'+path,data)
+    emit('changed')
     editing.value=false;ElMessage.success('已登记');await refresh()
   }catch(e){ElMessage.error(e.message)}finally{busy.value=false}
 }

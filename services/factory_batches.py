@@ -12,6 +12,7 @@ from services.organization import get_department_ancestor_ids
 from services.production_service import _inventory_user_ids_for_warehouse, _raw_warehouse
 from services.quality_workflow import resolve_quality_recipients_for_warehouse
 from services.time_utils import now_local
+from services.production_units import weight_per_unit
 
 ZERO = Decimal(0)
 QUANTUM = Decimal("0.0001")
@@ -227,7 +228,7 @@ def receive(db, task, user, p):
         total_cost += qty * issue.unit_cost
     check(inputs, "请登记本次生产实际耗用的原料批次")
     unit = task.ext_json["unit"].lower().strip()
-    kg = {"kg": 1, "千克": 1, "公斤": 1, "吨": 1000, "t": 1000, "克": Decimal(".001"), "g": Decimal(".001")}.get(unit) or p.kg_per_unit
+    kg = weight_per_unit(unit) or p.kg_per_unit
     check(kg, "该产品按件计量，请填写每库存单位的实际净重（公斤）")
     size = (Decimal(1000) / kg).quantize(QUANTUM, rounding="ROUND_DOWN")
     check(size > 0 and p.quantity <= size * 1000, "请核对重量，单次核算最多一千批")
@@ -255,7 +256,7 @@ def receive(db, task, user, p):
             cost = sum((Decimal(src["quantity"]) * prices[src["ticket"]] for src in sources), ZERO).quantize(QUANTUM, rounding="ROUND_DOWN")
         db.add(FactoryLot(task_id=task.id, batch_no=batch, quality_task_id=qc.id, received_by=user.id,
                           receipt_attachment_id=p.attachment_id, quantity=qty, material_cost=cost, sources=sources,
-                          location=p.location, staging_location=p.location, status="testing"))
+                          location=p.location.strip() or "待检区", staging_location=p.location.strip() or "待检区", status="testing"))
         remaining -= qty
         remaining_cost -= cost
     task.produced_quantity += p.quantity
@@ -287,10 +288,12 @@ def inspect(db, qc, user, p):
 def move(db, task, lot, user, p):
     access(db, task, user, "finished")
     check(lot.status in {"putaway", "isolate"}, "该批次当前无需移库")
+    location = p.location.strip()
     if lot.status == "putaway":
-        check(p.location.strip() not in {lot.location, lot.staging_location}, "请填写正式成品库位")
-    elif lot.location == lot.staging_location:
-        check(p.location.strip() != lot.location, "请填写不合格区库位")
+        check(not location or location not in {lot.staging_location, "待检区"}, "正式入库不能继续保存在待检区")
+    else:
+        location = location or "不合格区"
+        check(location != lot.staging_location, "不合格品须转入不合格区")
     qty = lot.quantity - lot.sample_quantity
     check(p.quantity == qty, "移库数量须与该批扣除取样后的实存一致")
     if lot.status == "putaway":
@@ -304,10 +307,14 @@ def move(db, task, lot, user, p):
             batch = db.scalar(select(InventoryBatch).where(InventoryBatch.warehouse_id == task.warehouse_id,
                               InventoryBatch.product_id == task.product_id, InventoryBatch.batch_no == lot.batch_no))
             batch.quality_grade, batch.source_type, batch.source_id = lot.grade, "factory_lot", lot.id
+            batch.detail_json = {"location": location, "production_date": lot.created_at.date().isoformat(),
+                "received_at": lot.created_at.isoformat(), "worker": task.ext_json.get("worker"),
+                "worker_no": str(task.ext_json["worker_id"]), "packaging": task.ext_json.get("packaging"),
+                "specification": task.ext_json.get("specification")}
         lot.status = "stored"
     else:
         lot.status = "isolated"
-    lot.location, lot.moved_at, lot.moved_by = p.location.strip(), now_local(), user.id
+    lot.location, lot.moved_at, lot.moved_by = location, now_local(), user.id
     db.flush()
     from services.production_supply import receive_supply
     receive_supply(db, task)

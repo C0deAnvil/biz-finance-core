@@ -1,6 +1,5 @@
 <template>
   <div class="queue-page">
-    <FactoryBatchWork ref="batchWork" />
     <el-row :gutter="16">
       <el-col :span="12">
         <PageSection title="待置货列表" description="销售订单待确认时显示，便于库存提前置货。">
@@ -396,7 +395,10 @@
             </el-table-column>
             <el-table-column prop="production_coverage" label="已安排在产供应" width="130" />
             <el-table-column label="选择实际置货批次" min-width="300"><template #default="scope">
-              <div v-for="batch in scope.row.batch_choices" :key="batch.batch_no || 'legacy'" style="margin:6px 0">
+              <el-select v-model="scope.row.selected_batches" multiple filterable clearable placeholder="搜索并选择批号 / 等级 / 库位" style="width:100%" @change="selectPlacementBatches(scope.row)">
+                <el-option v-for="batch in scope.row.batch_choices" :key="batch.batch_no || 'legacy'" :value="batch.batch_no || '__legacy__'" :label="[batch.batch_no || '历史无批号库存', batch.grade, batch.packaging, batch.location, batch.production_date, '可置 '+batch.quantity].filter(Boolean).join(' · ')" :disabled="Number(batch.quantity)<=0" />
+              </el-select>
+              <div v-for="batch in selectedPlacementChoices(scope.row)" :key="batch.batch_no || 'legacy'" style="margin:6px 0">
                 {{ batch.batch_no || '历史无批号库存' }} · {{ batch.grade || '' }} · 可置 {{ batch.quantity }}
                 <el-input-number v-model="batch.take" :min="0" :max="Number(batch.quantity)" :precision="4" @change="syncPlacementTotal(scope.row)" />
               </div>
@@ -591,7 +593,6 @@
 </template>
 
 <script setup>
-import FactoryBatchWork from "../../components/FactoryBatchWork.vue"
 import { downloadOrderPdf, printOrderPdf } from '../../utils/printPdf'
 import 'element-plus/es/components/select/style/css'
 import 'element-plus/es/components/message/style/css'
@@ -995,6 +996,13 @@ async function submitManualDemand() {
   }
 }
 
+function selectedPlacementChoices(row) {
+  return (row.batch_choices || []).filter(b=>(row.selected_batches || []).includes(b.batch_no || '__legacy__'))
+}
+function selectPlacementBatches(row) {
+  for(const b of row.batch_choices || []) if(!(row.selected_batches || []).includes(b.batch_no || '__legacy__')) b.take=0
+  syncPlacementTotal(row)
+}
 function syncPlacementTotal(row) { row.place_qty = Number(row.batch_choices.reduce((total,b)=>total+Number(b.take || 0),0).toFixed(4)) }
 function syncShipmentTotal(row) { shipmentForm.batches_checked=false; row.ship_quantity = Number(row.batch_allocations.reduce((total,b)=>total+Number(b.take || 0),0).toFixed(4)) }
 function pickedBatches(rows) { return (rows || []).filter(b=>Number(b.take)>0).map(b=>({batch_no:b.batch_no,quantity:String(b.take)})) }
@@ -1005,6 +1013,7 @@ async function openPlacementDialog(row) {
   placementForm.items = (row.items || []).map((it) => ({
     ...it,
     production_coverage: detail.items.find(i=>i.id===it.sales_order_item_id)?.production_coverage || 0,
+    selected_batches: [],
     batch_choices: (detail.items.find(i=>i.id===it.sales_order_item_id)?.batch_choices || []).map(b=>({...b,take:0})),
     place_qty: 0,
   }))
