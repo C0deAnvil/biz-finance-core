@@ -66,13 +66,27 @@ def test_weighed_receipt_release_quarantine_return_and_close(disposition):
         assert factory.list_tasks(db, worker, search="成品")["data"][0]["id"] == task_id
         first = apply("issue", 2)
         assert first.status == "pending"
+        assert db.scalar(select(Inventory).where(Inventory.material_id==mat.id)).quantity==15
+        with pytest.raises(HTTPException) as denied:
+            factory.post_ticket(task_id,first.id,Posting(quantity='2',batch_no='RAW-A',attachment_id=0),db,worker)
+        assert denied.value.status_code==403 and first.status=='pending'
         post(first, "2")
+        assert db.scalar(select(Inventory).where(Inventory.material_id==mat.id)).quantity==13
+        assert first.consumed==0
+        with pytest.raises(HTTPException):
+            factory.post_ticket(task_id,first.id,Posting(quantity='2',batch_no='RAW-A',attachment_id=0),db,keeper)
+        assert db.scalar(select(Inventory).where(Inventory.material_id==mat.id)).quantity==13
         second = apply("issue", "1.5")
         assert second.status == "review"
         assert factory.list_tasks(db, manager, approvals=True)["data"][0]["id"] == task_id
         factory.review(task_id, second.id, Review(approve=True), db, manager)
+        assert db.scalar(select(Inventory).where(Inventory.material_id==mat.id)).quantity==13
         post(second, ".6")
+        assert second.requested==D('1.5') and second.actual==D('.6') and second.keeper_id==keeper.id
+        assert db.scalar(select(Inventory).where(Inventory.material_id==mat.id)).quantity==D('12.4')
         post(apply("return", ".2", second.id), ".2")
+        task=db.get(ProductionTask,task_id)
+        assert task.usages[0].approved_quantity==D('2.6') and task.usages[0].actual_quantity==D('2.4')
         slip = attachment("factory_receipt", task_id, keeper)
         receipt = Receipt(quantity="2.4", confirmation="2.5", location="待检东",
                           attachment_id=slip, inputs={first.id: "2", second.id: ".4"})
@@ -95,6 +109,19 @@ def test_weighed_receipt_release_quarantine_return_and_close(disposition):
         assert run["received"] == D("2.4")
         assert sum(i["consumed"] for i in run["inputs"]) == D("2.4")
         assert len(run["lots"]) == 3
+        from models import InventoryOperationRequest
+        inbox_receipt=db.scalar(select(InventoryOperationRequest).where(
+            InventoryOperationRequest.source_type=="factory_receipt_evidence",
+            InventoryOperationRequest.source_id==receipt.attachment_id))
+        assert inbox_receipt.status=="completed"
+        assert [item["batch_no"] for item in inbox_receipt.handled_items_json]==[l.batch_no for l in lots]
+        issue_request=db.scalar(select(InventoryOperationRequest).where(
+            InventoryOperationRequest.source_type=="factory_ticket",InventoryOperationRequest.source_id==first.id))
+        assert issue_request.status=="completed" and issue_request.handled_items_json[0]["batch_no"]=="RAW-A"
+        assert D(issue_request.handled_items_json[0]['warehouse_confirmed_quantity'])==2
+        assert issue_request.handled_items_json[0]['warehouse_confirmed_by_id']==keeper.id
+        detail=factory.detail(task_id,db,keeper)['data']
+        assert detail['materials'][0]['issued']==D('2.6') and detail['materials'][0]['consumed']==D('2.4')
         if disposition == "rework":
             assert [i["ticket"] for i in lots[-1].sources] == [second.id]
         assert db.scalar(select(Inventory).where(Inventory.product_id == product.id)).quantity == 0
@@ -124,6 +151,11 @@ def test_weighed_receipt_release_quarantine_return_and_close(disposition):
         batch_id = next(b["id"] for b in after_quality["batches"] if b["batch_no"] == lots[0].batch_no)
         update_batch_location(stock.id, batch_id, BatchLocationUpdate(location="B排"), keeper, db)
         assert lots[0].location == "B排" and stock.quantity == 2
+        from services.factory_inventory_requests import sync_task
+        sync_task(db,db.get(ProductionTask,task_id))
+        putaway=db.scalar(select(InventoryOperationRequest).where(InventoryOperationRequest.source_type=='factory_lot',
+            InventoryOperationRequest.source_id==lots[0].id,InventoryOperationRequest.request_category=='factory_putaway'))
+        assert putaway.handled_items_json[0]['location']=='A排'
         with pytest.raises(HTTPException, match="批次余量"):
             apply_inventory_change(db, warehouse_id=wh.id, product_id=product.id, quantity=D(-1), transaction_type="sales_outbound")
         factory.dispose(task_id, lots[-1].id, Disposition(decision=disposition, reason="检验不合格"), db, manager)

@@ -1,6 +1,8 @@
 ﻿<template>
   <div class="page-stack">
-    <FactoryBatchWork v-if="canConfirmProduction" title="生产核对入库" @changed="load" />
+    <FactoryBatchWork ref="factoryOperations" embedded @changed="load" />
+    <InventoryQueuesView ref="salesOperations" embedded @changed="load" />
+    <div v-if="pendingOperationCount" class="inventory-inbox-notice" role="status"><span>有 {{ pendingOperationCount }} 项库存作业待处理（含待审批）</span><el-button type="primary" @click="inventoryInboxAnchor?.scrollIntoView({behavior:'smooth',block:'start'})">去处理库存作业</el-button></div>
     <el-row :gutter="12" class="summary-row">
       <el-col :span="6"><el-card shadow="hover"><div class="summary-label">本页库存条目</div><div class="summary-value">{{ filteredRows.length }}</div></el-card></el-col>
       <el-col :span="6"><el-card shadow="hover"><div class="summary-label">本页库存金额</div><div class="summary-value">{{ formatNumber(summary.inventoryAmount) }}</div></el-card></el-col>
@@ -228,20 +230,22 @@
       <template #footer><el-button @click="sampleReceiveVisible = false">取消</el-button><el-button type="primary" :loading="sampleReceiveSubmitting" @click="receiveSample">确认接收与初筛</el-button></template>
     </el-dialog>
 
-    <PageSection title="库存作业请求" description="所有生产领料、采购到货、质检放行、销售发货、退货回库等库存动作，统一由库管在此手工完成。">
+    <div ref="inventoryInboxAnchor">
+    <PageSection title="库存作业请求" description="统一处理生产领退料、待检实收、合格入库、隔离移库、采购、销售发货和退货。待处理事项优先显示，执行时核对实际批号及凭证。">
+      <template #actions><el-tag type="warning">待处理 {{ pendingOperationCount }}</el-tag><el-select v-model="operationStatusFilter" style="width:150px"><el-option label="待处理" value="pending" /><el-option label="已完成" value="completed" /><el-option label="全部记录" value="all" /></el-select><el-input v-model="operationSearch" clearable placeholder="搜索作业号 / 来源单号 / 产品 / 批号" style="width:300px" /><el-button @click="load">刷新作业</el-button></template>
       <div class="inventory-table-scroll inventory-operation-table-scroll">
-      <el-table class="inventory-operation-table" :data="operationRequests" stripe :fit="false" scrollbar-always-on>
-        <el-table-column label="操作" width="220" fixed="left">
+      <el-table class="inventory-operation-table" :data="filteredOperationRequests" stripe :fit="false" scrollbar-always-on>
+        <el-table-column label="操作" width="260" fixed="left">
           <template #default="scope">
             <el-button size="small" text type="primary" @click="openOperationRequest(scope.row)">详情</el-button>
             <el-button v-if="canApproveInventoryOperation(scope.row)" size="small" text type="warning" @click="openOperationRequest(scope.row, true)">{{ approvalActionLabel }}</el-button>
-            <el-button v-if="canExecuteInventoryOperation(scope.row)" size="small" text type="success" @click="openOperationRequest(scope.row, true)">执行</el-button>
+            <el-button v-if="canExecuteInventoryOperation(scope.row)" size="small" text type="success" @click="openOperationRequest(scope.row, true)">{{ scope.row.request_category==='factory_material_issue' ? '核定并出库' : scope.row.request_category==='factory_material_return' ? '核定并退库' : '执行' }}</el-button>
             <el-button v-if="canRejectOperation(scope.row)" size="small" text type="danger" @click="openRejectDialog(scope.row)">拒绝</el-button>
           </template>
         </el-table-column>
         <el-table-column prop="request_no" label="作业号" width="160" />
         <el-table-column prop="operation_type" label="类型" width="90">
-          <template #default="scope">{{ scope.row.operation_type === 'inbound' ? '入库' : '出库' }}</template>
+          <template #default="scope">{{ scope.row.request_category==='factory_isolate' ? '隔离移位' : ['factory_receipt','factory_rework_receipt'].includes(scope.row.request_category) ? '待检实收' : scope.row.operation_type === 'inbound' ? '入库' : '出库' }}</template>
         </el-table-column>
         <el-table-column prop="request_category_label" label="来源类别" width="190" />
         <el-table-column prop="source_no" label="来源单号" width="160"><template #default="scope">{{ scope.row.source_no || '-' }}</template></el-table-column>
@@ -255,16 +259,17 @@
             <span v-else>-</span>
           </template>
         </el-table-column>
+        <el-table-column label="批号" min-width="220"><template #default="scope"><div v-for="(item,index) in scope.row.item_lines || []" :key="index" class="operation-item-line">{{ item.batch_no || (scope.row.status==='completed'?'历史未记录':scope.row.request_category==='factory_receipt'?'实收时自动生成':'核对时确认') }}</div></template></el-table-column>
         <el-table-column label="数量" width="130" align="right">
           <template #default="scope">
             <template v-if="scope.row.item_lines?.length">
-              <div v-for="(item, index) in scope.row.item_lines" :key="index" class="operation-item-line">{{ formatNumber(item.quantity) }}</div>
+              <div v-for="(item, index) in scope.row.item_lines" :key="index" class="operation-item-line">{{ item.quantity_pending ? '待实重核算' : formatNumber(item.quantity)+' '+(item.unit || '') }}</div>
             </template>
             <span v-else>-</span>
           </template>
         </el-table-column>
-        <el-table-column prop="status_label" label="状态" width="120">
-          <template #default="scope"><el-tag :type="scope.row.status === 'completed' ? 'success' : 'warning'">{{ scope.row.status_label }}</el-tag></template>
+        <el-table-column prop="status_label" label="状态" width="160">
+          <template #default="scope"><el-tag :type="scope.row.status === 'completed' ? 'success' : 'warning'">{{ operationStatusText(scope.row) }}</el-tag></template>
         </el-table-column>
         <el-table-column prop="remark" label="备注" min-width="240" show-overflow-tooltip><template #default="scope">{{ scope.row.remark || '-' }}</template></el-table-column>
         <el-table-column prop="created_at" label="创建时间" width="180"><template #default="scope">{{ formatDateTime(scope.row.created_at) }}</template></el-table-column>
@@ -272,7 +277,8 @@
       </div>
     </PageSection>
 
-    <PageSection class="transaction-section" title="库存出入库记录" description="按当前账号的仓库权限展示库存流水；财务人员可查看全部仓库。">
+    </div>
+    <PageSection class="transaction-section" title="库存出入库记录" description="按仓库权限展示正式库存流水及逐批数量。待检实收和隔离移位记录可在库存作业请求的“已完成”中查看。">
       <template #actions>
         <el-select v-model="transactionFilters.warehouseId" clearable placeholder="仓库" class="w-180">
           <el-option v-for="item in warehouses" :key="item.id" :label="item.name" :value="item.id" />
@@ -287,7 +293,7 @@
           <el-option label="包装" value="packaging" />
         </el-select>
         <el-date-picker v-model="transactionFilters.dateRange" type="daterange" value-format="YYYY-MM-DD" range-separator="至" start-placeholder="开始日期" end-placeholder="结束日期" class="transaction-date-range" />
-        <el-input v-model="transactionFilters.keyword" clearable placeholder="搜索流水号 / 物料 / 原因 / 操作人" class="w-280" @keyup.enter="searchTransactions" />
+        <el-input v-model="transactionFilters.keyword" clearable placeholder="搜索批号 / 流水号 / 货品 / 来源单号" class="w-280" @keyup.enter="searchTransactions" />
         <el-button type="primary" @click="searchTransactions">搜索</el-button>
         <el-button @click="resetTransactionFilters">重置</el-button>
         <el-button @click="exportTransactionLedger">导出</el-button>
@@ -393,17 +399,18 @@
             <template #default="scope">{{ scope.row.unit_cost == null ? '-' : formatNumber(scope.row.unit_cost) }}</template>
           </el-table-column>
         </el-table>
+        <el-button v-if="canSplitOperation && !operationItemsReadOnly" @click="addOperationBatch">增加一个批次</el-button>
         <el-table :data="operationForm.items" border>
           <el-table-column label="产品ID" width="100"><template #default="scope">{{ scope.row.product_id || '-' }}</template></el-table-column>
           <el-table-column label="原料ID" width="100"><template #default="scope">{{ scope.row.material_id || '-' }}</template></el-table-column>
           <el-table-column label="物料名称" min-width="160"><template #default="scope">{{ operationItemName(scope.row) }}</template></el-table-column>
-          <el-table-column prop="batch_no" label="批次号" min-width="150" />
+          <el-table-column label="批次号" min-width="220"><template #default="scope"><el-select v-if="canSplitOperation && !operationItemsReadOnly" v-model="scope.row.batch_no" filterable placeholder="搜索实际移库批号" @change="markBatchSelection"><el-option v-for="b in activeOperation.batch_choices || []" :key="b.batch_no || 'legacy'" :value="b.batch_no || ''" :label="(b.batch_no || '历史未分批')+' · 可用 '+b.quantity" :disabled="Number(b.quantity)<=0" /></el-select><span v-else>{{ scope.row.batch_no || '历史未记录' }}</span></template></el-table-column>
           <el-table-column :label="expectedQuantityLabel" width="120">
             <template #default="scope">{{ formatNumber(scope.row.expected_quantity ?? scope.row.original_quantity ?? scope.row.quantity) }}</template>
           </el-table-column>
           <el-table-column :label="actualQuantityLabel" width="140">
             <template #default="scope">
-              <el-input-number v-model="scope.row.quantity" :disabled="operationItemsReadOnly" :min="0.01" :precision="2" style="width: 100%" />
+              <el-input-number v-model="scope.row.quantity" :disabled="operationItemsReadOnly" :min="0.0001" :precision="4" style="width: 100%" />
             </template>
           </el-table-column>
           <el-table-column v-if="!hidePriceInOperation" label="单价" width="140">
@@ -411,6 +418,8 @@
               <el-input-number v-model="scope.row.unit_cost" :disabled="operationItemsReadOnly" :min="0" :precision="4" style="width: 100%" />
             </template>
           </el-table-column>
+          <el-table-column v-if="activeOperation.source_type==='stock_transfer' && activeOperation.operation_type==='inbound'" label="存放位置（选填）" min-width="160"><template #default="scope"><el-input v-model="scope.row.location" :disabled="operationReadOnly" /></template></el-table-column>
+          <el-table-column v-if="canSplitOperation && !operationItemsReadOnly" label="操作" width="85"><template #default="scope"><el-button text type="danger" :disabled="operationForm.items.length<=1" @click="operationForm.items.splice(scope.$index,1)">移除</el-button></template></el-table-column>
         </el-table>
         <el-form-item class="mt-16" label="处理备注"><el-input v-model="operationForm.handled_remark" :disabled="operationReadOnly" type="textarea" :rows="3" /></el-form-item>
         <el-form-item label="调整原因"><el-input v-model="operationForm.adjust_reason" :disabled="operationReadOnly || operationApprovalMode" type="textarea" :rows="3" /></el-form-item>
@@ -552,7 +561,7 @@ import ElTable, { ElTableColumn } from 'element-plus/es/components/table/index.m
 import ElTooltip from 'element-plus/es/components/tooltip/index.mjs'
 import ElTag from 'element-plus/es/components/tag/index.mjs'
 
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import { get, post } from '../../api/client'
@@ -560,6 +569,7 @@ import AppPagination from '../../components/AppPagination.vue'
 import DelayedActionButton from '../../components/DelayedActionButton.vue'
 import PageSection from '../../components/PageSection.vue'
 import FactoryBatchWork from '../../components/FactoryBatchWork.vue'
+import InventoryQueuesView from './InventoryQueuesView.vue'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
 import 'element-plus/es/components/message-box/style/css'
 import AttachmentUploader from '../../components/AttachmentUploader.vue'
@@ -579,6 +589,29 @@ const transactions = ref([])
 const transactionLedgerRows = ref([])
 const transactionTotal = ref(0)
 const operationRequests = ref([])
+const inventoryInboxAnchor=ref(null)
+const operationStatusFilter=ref('pending'),operationSearch=ref('')
+function operationStatusText(row){
+  if(row.request_category==='factory_material_issue'){
+    if(row.status==='pending')return '待库管核定数量'
+    if(row.status==='completed')return '已核定并出库'
+  }
+  if(row.request_category==='factory_material_return'){
+    if(row.status==='pending')return '待库管核定退料'
+    if(row.status==='completed')return '已核定并退库'
+  }
+  return row.status_label
+}
+const operationPending=row=>['pending','processing','pending_manager_approval','pending_supervisor_approval'].includes(row.status)
+const pendingOperationCount=computed(()=>operationRequests.value.filter(operationPending).length)
+const filteredOperationRequests=computed(()=>operationRequests.value.filter(row=>{
+  if(operationStatusFilter.value==='pending' && !operationPending(row))return false
+  if(operationStatusFilter.value==='completed' && row.status!=='completed')return false
+  const key=operationSearch.value.toLowerCase()
+  return !key || [row.request_no,row.source_no,row.request_category_label,...(row.item_lines || []).flatMap(i=>[i.item_name,i.batch_no])].some(v=>String(v || '').toLowerCase().includes(key))
+}).sort((a,b)=>Number(operationPending(b))-Number(operationPending(a))))
+const factoryOperations = ref(null)
+const salesOperations = ref(null)
 const pendingSamples = ref([])
 const reservationsVisible=ref(false)
 const reservationDetail=ref(null)
@@ -667,7 +700,7 @@ const operationForm = reactive({ items: [], handled_remark: '', adjust_reason: '
 const isProductionInbound = computed(() => ['production_finished_inbound', 'production_quality_inbound'].includes(activeOperation.value?.request_category))
 const manualForm = reactive({ warehouse_id: null, source_no: '', remark: '', items: [] })
 const rejectForm = reactive({ reject_reason: '' })
-const canManualOperate = computed(() => auth.isRole('inventory'))
+const canManualOperate = computed(() => auth.isRole('inventory') || auth.isRole('system_admin'))
 const canAdjustCost = computed(() => ['finance', 'finance_super', 'system_admin'].includes(auth.user?.role_code))
 const costStatusLabel = (status) => status === 'actual' ? '实际成本' : status === 'estimated' ? '暂估成本' : '待定价'
 const formatUnitCost = (value) => value == null ? '-' : Number(value).toLocaleString('zh-CN', { minimumFractionDigits: 3, maximumFractionDigits: 8 })
@@ -737,7 +770,10 @@ const hidePriceInOperation = computed(() => activeOperation.value?.request_categ
 const expectedQuantityLabel = computed(() => activeOperation.value?.operation_type === 'inbound' ? '应到' : '应出')
 const actualQuantityLabel = computed(() => activeOperation.value?.operation_type === 'inbound' ? '实到' : '实出')
 const operationApprovalMode = computed(() => activeOperation.value?.status === 'pending_manager_approval' && canApproveInventoryOperation(activeOperation.value))
-const operationItemsReadOnly = computed(() => operationReadOnly.value || operationApprovalMode.value)
+const canSplitOperation=computed(()=>activeOperation.value?.source_type==='stock_transfer' && activeOperation.value.operation_type==='outbound')
+const operationItemsReadOnly = computed(() => operationReadOnly.value || operationApprovalMode.value || (activeOperation.value?.source_type==='stock_transfer' && activeOperation.value.operation_type==='inbound'))
+function markBatchSelection(){if(!operationForm.adjust_reason)operationForm.adjust_reason='按实际批号核对移库'}
+function addOperationBatch(){const first=operationForm.items[0];if(first){operationForm.items.push({...first,batch_no:'',quantity:0,expected_quantity:0});markBatchSelection()}}
 const operationDialogTitle = computed(() => {
   if (operationReadOnly.value) return '库存作业详情'
   return operationApprovalMode.value ? '\u5ba1\u6279\u5e93\u5b58\u5165\u5e93' : '\u6267\u884c\u5e93\u5b58\u4f5c\u4e1a'
@@ -971,12 +1007,13 @@ async function handleStockPaginationChange({ page, pageSize }) {
 }
 
 function buildOperationForm(row) {
-  operationForm.items = (row.original_items || row.handled_items || []).map((item) => ({
+  operationForm.items = ((row.status==='completed' && row.handled_items?.length) ? row.handled_items : row.original_items || []).map((item) => ({
     product_id: item.product_id || null,
     sales_order_item_id: item.sales_order_item_id || null,
     material_id: item.material_id || null,
     packaging_config_id: item.packaging_config_id || null,
     batch_no: item.batch_no || '',
+    location: item.location || '',
     expected_quantity: Number(item.quantity || 0),
     original_quantity: Number(item.quantity || 0),
     quantity: Number(item.quantity || 0),
@@ -1002,11 +1039,20 @@ function operationItemName(row) {
 
 function canRejectOperation(row) {
   if (!row) return false
+  if(row.source_type==='sales_dispatch' || (row.factory_task_id && row.source_type!=='factory_ticket'))return false
   if (row.status === 'pending_manager_approval') return canApproveInventoryOperation(row)
   return canExecuteInventoryOperation(row)
 }
 
 async function openOperationRequest(row, editable = false) {
+  if(row.source_type==='sales_dispatch' && editable && canExecuteInventoryOperation(row)){
+    await salesOperations.value.openUnifiedShipment(row)
+    return
+  }
+  if(row.factory_task_id && canConfirmProduction.value && factoryOperations.value){
+    try{await factoryOperations.value.openOperation(row,editable && canExecuteInventoryOperation(row))}catch(e){ElMessage.error(e.message)}
+    return
+  }
   const detail = await get(`/api/inventory/operation-requests/${row.id}`)
   activeOperation.value = detail
   const canEdit = editable && (
@@ -1142,9 +1188,16 @@ watch(
     await applyRouteFocus()
   }
 )
+let inboxRefreshTimer
+onMounted(()=>{inboxRefreshTimer=window.setInterval(async()=>{
+  if(document.hidden)return
+  try{operationRequests.value=await get('/api/inventory/operation-requests',{force:true})}catch{}
+},30000)})
+onBeforeUnmount(()=>{if(inboxRefreshTimer)window.clearInterval(inboxRefreshTimer)})
 </script>
 
 <style scoped>
+.inventory-inbox-notice{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 18px;background:#edf6ff;border:1px solid #b7d8fb;border-radius:8px;color:#174f7a;font-weight:600;flex-wrap:wrap}
 .page-stack { display: flex; flex-direction: column; gap: 16px; }
 .summary-row { margin-bottom: 0; }
 .summary-label { color: #909399; margin-bottom: 8px; }

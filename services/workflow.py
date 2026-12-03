@@ -611,6 +611,11 @@ def complete_inventory_operation_request(
     request = db.execute(select(InventoryOperationRequest).where(InventoryOperationRequest.id == request_id).with_for_update()).scalar_one_or_none()
     if request is None:
         raise HTTPException(status_code=404, detail="库存作业请求不存在")
+    from services.factory_inventory_requests import SOURCES
+    if request.source_type in SOURCES or request.request_category=="sales_shipment":
+        raise HTTPException(409,"请通过本作业的专用核对窗口执行，以保留批次、凭证和数量校验")
+    if request.request_category in {"production_material_issue","production_finished_inbound","production_quality_inbound"}:
+        raise HTTPException(409,"旧生产作业流程已停用，请使用新流程的领退料和按批次核对入库")
     _ensure_production_material_issue_approved(request, db)
     normalize_inventory_operation_request_approval(request, db)
     if _requires_inventory_manager_approval(request.operation_type, request.request_category) and request.handled_by_id is None:
@@ -619,6 +624,8 @@ def complete_inventory_operation_request(
         raise HTTPException(status_code=409, detail="当前库存作业已处理")
     if not payload.items:
         raise HTTPException(status_code=409, detail="请至少填写一条库存作业明细")
+    for item in payload.items:
+        item.batch_no=(item.batch_no or "").strip() or None
 
     # 成品生产入库必须有纸质入库/称重凭证，库管实收才是实际产量及绩效口径。
     if request.request_category in {"production_finished_inbound", "production_quality_inbound"}:
@@ -638,6 +645,7 @@ def complete_inventory_operation_request(
             "material_id": item.material_id,
             "packaging_config_id": item.packaging_config_id,
             "batch_no": item.batch_no,
+            "location": item.location,
             "quantity": float(item.quantity),
             "unit_cost": float(item.unit_cost or 0),
         }
@@ -650,6 +658,8 @@ def complete_inventory_operation_request(
             raise HTTPException(status_code=409, detail="采购入库成本必须与采购到货单一致；请在来源单据更正价格")
     changed = _normalized_inventory_items(handled_items) != _normalized_inventory_items(original_items)
     quantity_changed = _has_quantity_difference(original_items, handled_items)
+    if request.source_type=="stock_transfer":
+        quantity_changed=sum((Decimal(str(i.get("quantity") or 0)) for i in original_items),Decimal(0)) != sum((item.quantity for item in payload.items),Decimal(0))
     if changed and not (payload.adjust_reason or "").strip():
         raise HTTPException(status_code=409, detail="库存作业修改了系统预填明细，请填写调整原因")
     if quantity_changed and not (payload.quantity_difference_remark or "").strip():
@@ -672,37 +682,40 @@ def complete_inventory_operation_request(
         expected_status = "pending_outbound" if request.operation_type == "outbound" else "pending_inbound"
         if transfer is None or transfer.status != expected_status:
             raise HTTPException(status_code=409, detail="移库单状态已变化，请刷新库存作业")
-        if len(payload.items) != 1 or any(
-            getattr(payload.items[0], key) != getattr(transfer, key)
-            for key in ("product_id", "material_id", "packaging_config_id")
-        ):
-            raise HTTPException(status_code=409, detail="移库作业不能更换货品或增加其他明细")
-        if request.operation_type == "inbound" and Decimal(payload.items[0].quantity) != Decimal(transfer.quantity):
-            raise HTTPException(status_code=409, detail="移库入库数量须与实际出库数量一致；有差异请先处理异常")
-        if request.operation_type == "outbound":
-            stock = db.execute(select(Inventory).where(
-                Inventory.warehouse_id == request.warehouse_id,
-                Inventory.product_id == transfer.product_id,
-                Inventory.material_id == transfer.material_id,
-                Inventory.packaging_config_id == transfer.packaging_config_id,
-            ).with_for_update()).scalar_one_or_none()
-            available = max(Decimal(stock.quantity or 0) - Decimal(stock.reserved_quantity or 0), Decimal("0")) if stock else Decimal("0")
-            if Decimal(payload.items[0].quantity) > available:
-                raise HTTPException(status_code=409, detail=f"源仓库可用库存不足（可用 {available}）")
+        if any(getattr(item,key)!=getattr(transfer,key) for item in payload.items for key in ("product_id","material_id","packaging_config_id")):
+            raise HTTPException(409,"移库作业不能更换货品")
+        if len({item.batch_no for item in payload.items})!=len(payload.items):
+            raise HTTPException(409,"同一批号请合并为一条移库明细")
+        total=sum((item.quantity for item in payload.items),Decimal(0))
+        if request.operation_type=="outbound":
+            from models import InventoryBatch
+            from services.sales_batches import reserved
+            stock=db.scalar(select(Inventory).where(Inventory.warehouse_id==request.warehouse_id,
+                Inventory.product_id==transfer.product_id,Inventory.material_id==transfer.material_id,
+                Inventory.packaging_config_id==transfer.packaging_config_id).with_for_update())
+            available=max(Decimal(stock.quantity or 0)-Decimal(stock.reserved_quantity or 0),Decimal(0)) if stock else Decimal(0)
+            if total>available:
+                raise HTTPException(409,"源仓库可用库存不足")
+            batches=list(db.scalars(select(InventoryBatch).where(InventoryBatch.warehouse_id==request.warehouse_id,
+                InventoryBatch.product_id==transfer.product_id,InventoryBatch.material_id==transfer.material_id,
+                InventoryBatch.packaging_config_id==transfer.packaging_config_id).with_for_update()))
+            for item in payload.items:
+                batch=next((b for b in batches if b.batch_no==item.batch_no),None)
+                quantity=batch.quantity if batch else stock.quantity-sum((max(b.quantity,Decimal(0)) for b in batches),Decimal(0)) if not item.batch_no else Decimal(0)
+                held=reserved(db,request.warehouse_id,transfer.product_id,item.batch_no) if transfer.product_id else Decimal(0)
+                if item.quantity>quantity-held:
+                    raise HTTPException(409,"移库批次余量不足或已被销售置货锁定")
         else:
-            outbound_request = db.execute(select(InventoryOperationRequest).where(
-                InventoryOperationRequest.source_type == "stock_transfer",
-                InventoryOperationRequest.source_id == transfer.id,
-                InventoryOperationRequest.request_category == "stock_transfer_outbound",
-                InventoryOperationRequest.status == "completed",
-            )).scalar_one_or_none()
-            transfer_outbound_cost = db.execute(select(InventoryTransaction).where(
-                InventoryTransaction.related_type == "inventory_operation_request",
-                InventoryTransaction.related_id == (outbound_request.id if outbound_request else -1),
-                InventoryTransaction.transaction_type == "stock_transfer_out",
-            )).scalar_one_or_none()
-            if transfer_outbound_cost is None:
-                raise HTTPException(status_code=409, detail="未找到源仓出库成本，无法确定移库入库成本")
+            if total!=transfer.quantity or _quantity_bucket(handled_items)!=_quantity_bucket(request.original_items_json or []):
+                raise HTTPException(409,"移库入库的货品、批号及逐批数量必须与源仓实际出库一致")
+            outbound_request=db.scalar(select(InventoryOperationRequest).where(
+                InventoryOperationRequest.source_type=="stock_transfer",InventoryOperationRequest.source_id==transfer.id,
+                InventoryOperationRequest.request_category=="stock_transfer_outbound",InventoryOperationRequest.status=="completed"))
+            outgoing=list(db.scalars(select(InventoryTransaction).where(InventoryTransaction.related_type=="inventory_operation_request",
+                InventoryTransaction.related_id== (outbound_request.id if outbound_request else -1),InventoryTransaction.transaction_type=="stock_transfer_out")))
+            transfer_costs={tx.batch_no:tx for tx in outgoing}
+            if any(item.batch_no not in transfer_costs or -transfer_costs[item.batch_no].quantity!=item.quantity for item in payload.items):
+                raise HTTPException(409,"缺少对应批次的源仓出库成本，不能入库")
     if request.request_category in {"production_finished_inbound", "production_quality_inbound"}:
         task = db.execute(select(ProductionTask).where(ProductionTask.id == request.source_id).with_for_update()).scalar_one_or_none()
         if task is None:
@@ -782,11 +795,9 @@ def complete_inventory_operation_request(
                 line_entry["cost"] += -Decimal(row.total_cost)
                 if row.cost_status == "unpriced" or (row.cost_status == "estimated" and line_entry["status"] != "unpriced"):
                     line_entry["status"] = row.cost_status
-    if request.request_category == "stock_transfer_inbound":
-        for actual, expected in zip(payload.items, request.original_items_json or []):
-            if (actual.batch_no or "") != (expected.get("batch_no") or ""):
-                raise HTTPException(409, "目标仓入库批号必须与源仓实际出库批号一致")
     for index, item in enumerate(payload.items):
+        if request.source_type=="stock_transfer" and request.operation_type=="inbound":
+            transfer_outbound_cost=transfer_costs[item.batch_no]
         try:
             return_cost = (
                 (return_origin_line_cost or {}).get(item.sales_order_item_id)
@@ -826,7 +837,19 @@ def complete_inventory_operation_request(
                 replace_opening_estimate=request.request_category in {"purchase_receipt_inbound", "purchase_quality_inbound"},
                 created_by_id=current_user.id,
             )
+            if request.source_type=="stock_transfer" and request.operation_type=="inbound" and item.batch_no:
+                from models import InventoryBatch
+                identity=[InventoryBatch.product_id==item.product_id,InventoryBatch.material_id==item.material_id,
+                          InventoryBatch.packaging_config_id==item.packaging_config_id,InventoryBatch.batch_no==item.batch_no]
+                source_batch=db.scalar(select(InventoryBatch).where(InventoryBatch.warehouse_id==transfer.source_warehouse_id,*identity))
+                target_batch=db.scalar(select(InventoryBatch).where(InventoryBatch.warehouse_id==transfer.target_warehouse_id,*identity).with_for_update())
+                if source_batch and target_batch:
+                    target_batch.quality_grade=source_batch.quality_grade
+                    target_batch.source_type,target_batch.source_id="stock_transfer",transfer.id
+                    target_batch.detail_json={**(source_batch.detail_json or {}),"location":item.location or (target_batch.detail_json or {}).get("location", ""),
+                        "transferred_from_warehouse":transfer.source_warehouse_id,"transfer_id":transfer.id}
             handled_items[index]["unit_cost"] = float(transaction.unit_cost)
+            handled_items[index]["transaction_id"] = transaction.id
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 

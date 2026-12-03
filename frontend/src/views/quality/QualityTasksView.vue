@@ -217,6 +217,7 @@
         <el-descriptions-item label="来源任务">{{ detail.production_task_no || '-' }}</el-descriptions-item>
         <el-descriptions-item label="流程提示">{{ detail.workflow_hint || '-' }}</el-descriptions-item>
       </el-descriptions>
+      <el-table v-if="detail.transfer_batches?.length" :data="detail.transfer_batches" border><el-table-column prop="batch_no" label="本次移库实际批号" /><el-table-column prop="quantity" label="本批数量" /></el-table>
       <AttachmentUploader v-if="detail?.source_category === 'factory_batch'" business-type="factory_qc" :business-id="detail.id" readonly />
       <div class="detail-toolbar mt-16"><span>质检记录</span></div>
       <el-table :data="detail?.inspections || []" stripe>

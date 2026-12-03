@@ -82,6 +82,13 @@ def _assigned_operation_request_ids(db: Session, current_user: User) -> list[int
 
 
 def _can_access_operation_request(db: Session, current_user: User, row: InventoryOperationRequest) -> bool:
+    from services.factory_inventory_requests import SOURCES,context
+    if row.source_type in SOURCES:
+        if current_user.role.code in {"finance","finance_super","manager","chairman"}:
+            return warehouse_in_scope(db,current_user,row.warehouse_id)
+        from api.routers.factory import capabilities
+        task,_,_=context(db,row)
+        return bool(task and any(capabilities(db,task,current_user).values()))
     if row.source_type == "stock_transfer" and current_user.role.code == "inventory":
         warehouse = db.get(Warehouse, row.warehouse_id)
         if warehouse and warehouse.manager_user_id:

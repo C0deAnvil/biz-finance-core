@@ -20,6 +20,7 @@
         <el-table-column label="数量" width="100">
           <template #default="scope">{{ formatNumber(scope.row.quantity) }}</template>
         </el-table-column>
+        <el-table-column label="实际出库批次" min-width="220"><template #default="scope"><div v-for="(b,index) in scope.row.batches || []" :key="index">{{ b.batch_no || '历史未分批' }} · {{ formatNumber(b.quantity) }}</div><span v-if="!scope.row.batches?.length">待出库核对</span></template></el-table-column>
         <el-table-column prop="created_by_name" label="发起人" width="110" />
         <el-table-column prop="carrier_name" label="运送人" width="110" />
         <el-table-column prop="carrier_phone" label="联系方式" width="140" />

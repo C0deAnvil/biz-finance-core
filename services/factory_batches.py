@@ -170,6 +170,9 @@ def post_ticket(db, task, row, user, p):
     usage = next(u for u in task.usages if u.material_id == row.material_id)
     usage.actual_quantity -= qty
     usage.issued_quantity += max(-qty, ZERO)
+    # Warehouse confirmation and posting are atomic in the new workflow.
+    # Returns reduce net custody, while cumulative confirmed issues remain auditable.
+    usage.approved_quantity = usage.issued_quantity
     if not task.started_at:
         task.started_at = now_local()
 
@@ -284,6 +287,8 @@ def inspect(db, qc, user, p):
     if not passed:
         recipients += [task.ext_json["worker_id"], task.created_by_id, *_role_user_ids(db, "manager", "chairman")]
     announce(db, task, user, f"{lot.batch_no} {p.grade}，请{'上架' if passed else '转入不合格区'}", recipients)
+    from services.factory_inventory_requests import sync_task
+    sync_task(db,task)
     return passed
 
 

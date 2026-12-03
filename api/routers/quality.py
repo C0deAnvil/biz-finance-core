@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import and_, or_, select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, object_session
 
 from database import get_db
 from dependencies import get_current_user, require_roles
@@ -55,7 +55,7 @@ from services.sales_return_workflow import create_sales_return_inbound_request, 
 from services.organization import get_inventory_scope_warehouse_ids
 from services.warehouse_lookup import get_finished_warehouse, get_raw_warehouse
 from services.workflow import create_inventory_operation_request
-from services.stock_transfer_workflow import repair_pending_transfer_jobs, sync_transfer_inspection
+from services.stock_transfer_workflow import batch_lines, repair_pending_transfer_jobs, sync_transfer_inspection
 from services.time_utils import now_local
 from services.workflow_repair import repair_quality_workflows
 
@@ -177,6 +177,7 @@ def _serialize_quality_task(
         "production_task_no": production_task.task_no if production_task else None,
         "stock_transfer_id": transfer.id if transfer else None,
         "stock_transfer_no": transfer.transfer_no if transfer else None,
+        "transfer_batches": batch_lines(object_session(task),transfer.id) if transfer and object_session(task) else [],
         "supplier_sample_id": sample.id if sample else None,
         "supplier_sample_no": sample.sample_no if sample else None,
         "sample_quantity": float(sample.received_quantity or sample.quantity) if sample else None,

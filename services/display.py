@@ -42,6 +42,7 @@ STATUS_LABELS = {
     "pending_special_approval": "待特殊领用审批",
     "pending_disposition": "待异常处理",
     "pending_manager_approval": "待经理审批",
+    "pending_supervisor_approval": "待生产主管审批",
     "pending_finance_approval": "待财务审批",
     "pending_chairman_approval": "待董事长确认",
     "pending_finance_check": "待财务核对",
@@ -284,6 +285,9 @@ def payment_stage_label(payment_stage: str | None) -> str:
 
 
 def inventory_request_category_label(category: str | None) -> str:
+    from services.factory_inventory_requests import LABELS
+    if category in LABELS:
+        return LABELS[category]
     value = str(category or "").strip()
     return INVENTORY_REQUEST_CATEGORY_LABELS.get(value, value or "-")
 

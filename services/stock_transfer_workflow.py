@@ -38,6 +38,13 @@ def _items(transfer: StockTransfer, *, quantity: Decimal | None = None, batch_no
     }]
 
 
+def batch_lines(db,transfer_id):
+    row=db.scalar(select(InventoryOperationRequest).where(InventoryOperationRequest.source_type=="stock_transfer",
+        InventoryOperationRequest.source_id==transfer_id,InventoryOperationRequest.request_category=="stock_transfer_outbound",
+        InventoryOperationRequest.status=="completed").order_by(InventoryOperationRequest.id.desc()).limit(1))
+    return row.handled_items_json or [] if row else []
+
+
 def create_transfer_operation(db: Session, transfer: StockTransfer, operation_type: str, requested_by_id: int, *, items: list[dict] | None = None) -> InventoryOperationRequest:
     outbound = operation_type == "outbound"
     warehouse_id = transfer.source_warehouse_id if outbound else transfer.target_warehouse_id
@@ -106,11 +113,10 @@ def sync_transfer_operation(db: Session, request: InventoryOperationRequest, cur
     if transfer is None:
         raise HTTPException(status_code=404, detail="移库单不存在")
     handled = request.handled_items_json or []
-    if len(handled) != 1 or any(
-        handled[0].get(key) != getattr(transfer, key) for key in ("product_id", "material_id", "packaging_config_id")
-    ):
+    if not handled or any(item.get(key) != getattr(transfer,key)
+        for item in handled for key in ("product_id","material_id","packaging_config_id")):
         raise HTTPException(status_code=409, detail="移库作业不允许更换货品；请核对作业明细")
-    quantity = Decimal(str(handled[0]["quantity"]))
+    quantity = sum((Decimal(str(item["quantity"])) for item in handled),Decimal(0))
     if request.request_category == "stock_transfer_outbound":
         if transfer.status != "pending_outbound":
             raise HTTPException(status_code=409, detail="移库单已出库或状态不允许出库")

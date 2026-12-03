@@ -33,7 +33,7 @@ def _p(value, size=10, align=0, bold=False):
     ))
 
 
-def render_stock_transfer_pdf(transfer: StockTransfer, document_type: str) -> bytes:
+def render_stock_transfer_pdf(transfer: StockTransfer, document_type: str, batches=None) -> bytes:
     """Render an A4 outbound handover or inbound receipt with signature positions."""
     outbound = document_type == "outbound"
     title = "库存移库出库交接单" if outbound else "库存移库入库验收单"
@@ -60,7 +60,14 @@ def render_stock_transfer_pdf(transfer: StockTransfer, document_type: str) -> by
     details = [[_p("类型", bold=True), _p("编码", bold=True), _p("物品名称", bold=True), _p("数量", bold=True)], [_p(item_type), _p(item_code), _p(item_name), _p(transfer.quantity)]]
     item_table = Table(details, colWidths=[28 * mm, 45 * mm, 72 * mm, 33 * mm], rowHeights=[11 * mm, 16 * mm])
     item_table.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 1.4, colors.black), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (0, 0), (-1, 0), "CENTER")]))
-    story += [item_table, Spacer(1, 7 * mm), _p(f"备注：{transfer.remark or '-'}", 10), Spacer(1, 28 * mm)]
+    story += [item_table, Spacer(1, 7 * mm)]
+    if batches:
+        batch_table=Table([[_p("批号",bold=True),_p("本批移库数量",bold=True)]]+
+            [[_p(b.get("batch_no") or "历史未分批"),_p(b["quantity"])] for b in batches],
+            colWidths=[120*mm,58*mm],repeatRows=1)
+        batch_table.setStyle(TableStyle([("GRID",(0,0),(-1,-1),.7,colors.black),("VALIGN",(0,0),(-1,-1),"MIDDLE")]))
+        story += [batch_table,Spacer(1,5*mm)]
+    story += [_p(f"备注：{transfer.remark or '-'}", 10), Spacer(1, 15 * mm)]
     labels = ["源仓库经办人签字", "承运人签字", "复核人签字"] if outbound else ["目标仓库经办人签字", "承运人签字", "质检员签字（如需）"]
     signatures = [[_p(label, 10, TA_CENTER, True) for label in labels], [_p("\n\n日期：      年   月   日") for _ in labels]]
     sign_table = Table(signatures, colWidths=[59 * mm] * 3, rowHeights=[12 * mm, 35 * mm])

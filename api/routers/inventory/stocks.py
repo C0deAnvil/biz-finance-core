@@ -69,6 +69,14 @@ from api.routers.inventory._common import _apply_stock_take_submission, _assigne
 router = APIRouter(prefix="/inventory", tags=["inventory"])
 
 
+def factory_task_id(db,row):
+    from services.factory_inventory_requests import SOURCES,context
+    if row.source_type not in SOURCES:
+        return None
+    task,_,_=context(db,row)
+    return task.id if task else None
+
+
 @router.get("/stocks/{stock_id}/batches")
 def stock_batches(stock_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db), include_empty: bool = False):
     from models import FactoryLot, InventoryBatch
@@ -430,6 +438,7 @@ def list_transactions(
     page: int | None = Query(default=None, ge=1), page_size: int = Query(default=50, ge=1, le=100),
     current_user: User = Depends(get_current_user), db: Session = Depends(get_db)
 ):
+    from models import FactoryLot,FactoryMaterialTicket
     query = (
         select(InventoryTransaction)
         .outerjoin(Warehouse, InventoryTransaction.warehouse_id == Warehouse.id)
@@ -480,6 +489,9 @@ def list_transactions(
                 InventoryTransaction.transaction_no.contains(term, autoescape=True),
                 InventoryTransaction.transaction_type.contains(term, autoescape=True),
                 InventoryTransaction.batch_no.contains(term, autoescape=True),
+                and_(InventoryTransaction.related_type=="sales_order",InventoryTransaction.related_id.in_(select(SalesOrder.id).where(SalesOrder.order_no.contains(term,autoescape=True)))),
+                and_(InventoryTransaction.related_type=="factory_ticket",InventoryTransaction.related_id.in_(select(FactoryMaterialTicket.id).join(ProductionTask).where(ProductionTask.task_no.contains(term,autoescape=True)))),
+                and_(InventoryTransaction.related_type=="factory_lot",InventoryTransaction.related_id.in_(select(FactoryLot.id).join(ProductionTask).where(ProductionTask.task_no.contains(term,autoescape=True)))),
                 Warehouse.name.contains(term, autoescape=True),
                 Warehouse.code.contains(term, autoescape=True),
                 Product.name.contains(term, autoescape=True),
@@ -545,6 +557,14 @@ def list_transactions(
         )
         for row in rows
     ]
+    references={}
+    for source,model in [('sales_order',SalesOrder),('factory_ticket',FactoryMaterialTicket),('factory_lot',FactoryLot)]:
+        ids={r.related_id for r in rows if r.related_type==source and r.related_id}
+        for entity in db.scalars(select(model).where(model.id.in_(ids))) if ids else []:
+            references[(source,entity.id)]=entity.order_no if source=='sales_order' else db.get(ProductionTask,entity.task_id).task_no
+    for row,item in zip(rows,items):
+        if not item['related_no']:
+            item['related_no']=references.get((row.related_type,row.related_id))
     if page is not None:
         return api_response(data={"items": items, "pagination": {"page": page, "page_size": page_size, "total": total or 0}})
     return api_response(data=items)
@@ -553,6 +573,10 @@ def list_transactions(
 @router.get("/operation-requests")
 def list_operation_requests(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     repair_pending_transfer_jobs(db)
+    from services.factory_inventory_requests import repair as repair_factory
+    repair_factory(db)
+    from services.sales_inventory_requests import repair as repair_sales
+    repair_sales(db)
     query = select(InventoryOperationRequest).order_by(InventoryOperationRequest.created_at.desc(), InventoryOperationRequest.id.desc())
     warehouse_ids = _scoped_warehouse_ids(db, current_user)
     if warehouse_ids is not None:
@@ -573,19 +597,19 @@ def list_operation_requests(current_user: User = Depends(get_current_user), db: 
     product_ids = {
         item.get("product_id")
         for row in rows
-        for item in (row.original_items_json or [])
+        for item in ((row.original_items_json or [])+(row.handled_items_json or []))
         if item.get("product_id")
     }
     material_ids = {
         item.get("material_id")
         for row in rows
-        for item in (row.original_items_json or [])
+        for item in ((row.original_items_json or [])+(row.handled_items_json or []))
         if item.get("material_id")
     }
     packaging_ids = {
         item.get("packaging_config_id")
         for row in rows
-        for item in (row.original_items_json or [])
+        for item in ((row.original_items_json or [])+(row.handled_items_json or []))
         if item.get("packaging_config_id")
     }
     product_map = {
@@ -604,7 +628,7 @@ def list_operation_requests(current_user: User = Depends(get_current_user), db: 
     def item_lines(row: InventoryOperationRequest) -> list[dict]:
         lines: list[dict] = []
         is_sample = row.source_type == "supplier_sample" or row.request_category == "supplier_sample"
-        for item in row.original_items_json or []:
+        for item in (row.handled_items_json if row.status=="completed" and row.handled_items_json else row.original_items_json) or []:
             product = product_map.get(item.get("product_id"))
             material = material_map.get(item.get("material_id"))
             packaging = packaging_map.get(item.get("packaging_config_id"))
@@ -635,6 +659,9 @@ def list_operation_requests(current_user: User = Depends(get_current_user), db: 
                 "item_type_label": item_type_label,
                 "item_name": item_name,
                 "quantity": float(Decimal(str(quantity or 0))),
+                "batch_no":item.get("batch_no"),
+                "quantity_pending":bool(item.get("quantity_pending")),
+                "unit":product.unit if product else material.unit if material else "个",
             })
         return lines
 
@@ -662,6 +689,8 @@ def list_operation_requests(current_user: User = Depends(get_current_user), db: 
                 "item_lines": item_lines(row),
                 "created_at": row.created_at.isoformat() if row.created_at else None,
                 "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+                "factory_task_id": factory_task_id(db,row),
+                "sales_order_id": db.get(InventoryDispatchQueue,row.source_id).sales_order_id if row.source_type=="sales_dispatch" else None,
             }
             for row in rows
         ]
@@ -678,6 +707,22 @@ def get_operation_request_detail(request_id: int, current_user: User = Depends(g
     if normalize_inventory_operation_request_approval(row, db):
         db.commit()
     source_detail = _operation_source_detail(db, row)
+    batch_choices=[]
+    if row.source_type=='stock_transfer' and row.operation_type=='outbound':
+        transfer=db.get(StockTransfer,row.source_id)
+        if transfer.product_id:
+            from services.sales_batches import choices
+            batch_choices=choices(db,row.warehouse_id,transfer.product_id)
+        else:
+            from models import InventoryBatch
+            batches=list(db.scalars(select(InventoryBatch).where(InventoryBatch.warehouse_id==row.warehouse_id,
+                InventoryBatch.material_id==transfer.material_id,InventoryBatch.packaging_config_id==transfer.packaging_config_id,
+                InventoryBatch.product_id==transfer.product_id,InventoryBatch.quantity>0)))
+            batch_choices=[dict(batch_no=b.batch_no,quantity=b.quantity) for b in batches]
+            stock=db.scalar(select(Inventory).where(Inventory.warehouse_id==row.warehouse_id,Inventory.product_id==transfer.product_id,
+                Inventory.material_id==transfer.material_id,Inventory.packaging_config_id==transfer.packaging_config_id))
+            unbatched=stock.quantity-sum((b.quantity for b in batches),Decimal(0)) if stock else Decimal(0)
+            if unbatched>0:batch_choices.append(dict(batch_no=None,quantity=unbatched))
     return api_response(
         data={
             "id": row.id,
@@ -699,8 +744,10 @@ def get_operation_request_detail(request_id: int, current_user: User = Depends(g
             "original_items": row.original_items_json or [],
             "handled_items": row.handled_items_json or [],
             "source_detail": source_detail,
+            "batch_choices":batch_choices,
             "created_at": row.created_at.isoformat() if row.created_at else None,
             "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+            "factory_task_id": factory_task_id(db,row),
         }
     )
 
@@ -732,6 +779,15 @@ def reject_operation_request(
         raise HTTPException(status_code=404, detail="库存作业请求不存在")
     if not _can_access_operation_request(db, current_user, row):
         raise HTTPException(status_code=403, detail="仅可处理本仓库范围内的库存作业")
+    from services.factory_inventory_requests import SOURCES,reject as reject_factory
+    if row.source_type in SOURCES:
+        reject_factory(db,row,current_user,payload.reject_reason)
+        write_operation_log(db,user_id=current_user.id,module="inventory",action="reject_factory_request",
+                            content=payload.reject_reason,after_data={"request_id":row.id})
+        db.commit()
+        return api_response(data={"status":row.status})
+    if row.source_type=="sales_dispatch":
+        raise HTTPException(409,"销售发货请处理订单异常或释放占货，不能直接驳回库存任务")
     if row.status not in {"pending", "processing"}:
         raise HTTPException(status_code=409, detail="当前库存作业状态不允许驳回")
     row.status = "rejected"

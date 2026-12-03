@@ -48,6 +48,7 @@ class Review(BaseModel):
 
 
 class Posting(BaseModel):
+    inventory_request_id: int | None = None
     quantity: Qty
     batch_no: str | None = Field(None, max_length=80)
     attachment_id: int
@@ -55,6 +56,7 @@ class Posting(BaseModel):
 
 
 class Receipt(BaseModel):
+    inventory_request_id: int | None = None
     quantity: Qty
     confirmation: Qty
     inputs: dict[int, Qty] = Field(default_factory=dict)
@@ -65,6 +67,7 @@ class Receipt(BaseModel):
 
 
 class Movement(BaseModel):
+    inventory_request_id: int | None = None
     location: str = Field("", max_length=120)
     quantity: Decimal = Field(ge=0, decimal_places=4)
 
@@ -75,6 +78,8 @@ class Disposition(BaseModel):
 
 
 def finish(db, task, user, action, data):
+    from services.factory_inventory_requests import sync_task
+    sync_task(db,task)
     write_operation_log(db, user_id=user.id, module="production", action=action,
                         content=task.task_no, after_data={"task_id": task.id, **data})
     db.commit()
@@ -130,11 +135,14 @@ def detail(task_id: int, db: DB, user: Actor):
     flow.check(any(rights.values()), "无权查看这张任务", 403)
     rows = flow.tickets(db, task)
     materials = [dict(id=u.material_id, name=u.material.name, unit=u.material.unit, net=u.actual_quantity,
+                      issued=sum((r.actual for r in rows if r.material_id==u.material_id and r.kind=="issue" and r.status=="posted"),flow.ZERO),
+                      consumed=sum((r.consumed for r in rows if r.material_id==u.material_id and r.kind=="issue" and r.status=="posted"),flow.ZERO),
                       limits=task.ext_json["limits"][str(u.material_id)]) for u in task.usages]
     material_tickets = [dict(id=r.id, kind=r.kind, source_id=r.source_id, material_id=r.material_id,
                              material=next(m["name"] for m in materials if m["id"] == r.material_id),
                              status=r.status, requested=r.requested, actual=r.actual, batch=r.batch_no,
                              available=flow.balance(rows, r) if r.kind == "issue" and r.status == "posted" else 0,
+                             confirmed_by=db.get(User,r.keeper_id).full_name if r.keeper_id and db.get(User,r.keeper_id) else None,
                              attachment_id=r.attachment_id, note=r.note, applicant=r.applicant_id) for r in rows]
     batches = []
     for lot in flow.lots(db, task):
@@ -172,7 +180,9 @@ def detail(task_id: int, db: DB, user: Actor):
                             stock=[dict(warehouse=w, quantity=q) for w, q in balances], sources=sources, movements=destinations, attachment_id=lot.receipt_attachment_id,
                             quality_id=lot.quality_task_id, disposition=lot.disposition))
     from services.production_runs import records
-    return api_response(data=dict(materials=materials, tickets=material_tickets, lots=batches, rights=rights, runs=records(db, task),
+    return api_response(data=dict(task=dict(id=task.id,task_no=task.task_no,product=task.product.name,
+        expected=task.planned_quantity,produced=task.produced_quantity,status=task.status,**task.ext_json),
+        materials=materials, tickets=material_tickets, lots=batches, rights=rights, runs=records(db, task),
                                   notes=task.notes, warehouse=task.warehouse.name))
 
 
@@ -209,6 +219,8 @@ def withdraw(task_id: int, ident: int, db: DB, user: Actor):
 @router.post("/{task_id}/tickets/{ident}/post")
 def post_ticket(task_id: int, ident: int, p: Posting, db: DB, user: Actor):
     task = flow.lock_task(db, task_id)
+    from services.factory_inventory_requests import validate_pending
+    validate_pending(db,task,p.inventory_request_id,"factory_ticket",ident)
     flow.post_ticket(db, task, child(db, Ticket, task, ident), user, p)
     return finish(db, task, user, "factory_material_post", {"ticket": ident, **p.model_dump(mode="json")})
 
@@ -216,6 +228,8 @@ def post_ticket(task_id: int, ident: int, p: Posting, db: DB, user: Actor):
 @router.post("/{task_id}/receipt")
 def receive(task_id: int, p: Receipt, db: DB, user: Actor):
     task = flow.lock_task(db, task_id)
+    from services.factory_inventory_requests import validate_pending
+    validate_pending(db,task,p.inventory_request_id,"factory_receipt_ready",task_id)
     flow.receive(db, task, user, p)
     return finish(db, task, user, "factory_weigh_receipt", p.model_dump(mode="json"))
 
@@ -223,6 +237,8 @@ def receive(task_id: int, p: Receipt, db: DB, user: Actor):
 @router.post("/{task_id}/lots/{ident}/move")
 def move(task_id: int, ident: int, p: Movement, db: DB, user: Actor):
     task = flow.lock_task(db, task_id)
+    from services.factory_inventory_requests import validate_pending
+    validate_pending(db,task,p.inventory_request_id,"factory_lot",ident)
     lot = child(db, FactoryLot, task, ident)
     flow.move(db, task, lot, user, p)
     return finish(db, task, user, "factory_move", {"batch": lot.batch_no, **p.model_dump(mode="json")})
@@ -249,6 +265,7 @@ def dispose(task_id: int, ident: int, p: Disposition, db: DB, user: Actor):
 
 
 class ReworkReceipt(BaseModel):
+    inventory_request_id: int | None = None
     quantity: Qty
     confirmation: Qty
     location: str = Field("待检区", max_length=120)
@@ -258,6 +275,8 @@ class ReworkReceipt(BaseModel):
 @router.post("/{task_id}/lots/{ident}/rework-receipt")
 def rework_receipt(task_id: int, ident: int, p: ReworkReceipt, db: DB, user: Actor):
     task = flow.lock_task(db, task_id)
+    from services.factory_inventory_requests import validate_pending
+    validate_pending(db,task,p.inventory_request_id,"factory_rework",ident)
     flow.access(db, task, user, "finished")
     parent = child(db, FactoryLot, task, ident)
     flow.check(parent.status == "reworking", "当前批次没有待实收的返工")

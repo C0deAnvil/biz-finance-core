@@ -183,8 +183,9 @@ def stock_transfer_pdf(
     if transfer is None:
         raise HTTPException(status_code=404, detail="移库单不存在")
     name = "outbound" if document_type == "outbound" else "inbound"
+    from services.stock_transfer_workflow import batch_lines
     return Response(
-        content=render_stock_transfer_pdf(transfer, document_type), media_type="application/pdf",
+        content=render_stock_transfer_pdf(transfer, document_type,batch_lines(db,transfer.id)), media_type="application/pdf",
         headers={"Content-Disposition": f'inline; filename="stock-transfer-{name}-{transfer.transfer_no}.pdf"', "Cache-Control": "no-store"},
     )
 

@@ -655,8 +655,10 @@ def mark_placement(
                 business_id=order.id,
                 priority="high",
             )
-    db.commit()
     sync_sales_order_process_status(db, order, updated_by_id=current_user.id)
+    from services.sales_inventory_requests import sync_one
+    sync_one(db,order,queue)
+    db.commit()
     return api_response(msg="置货状态已更新")
 
 
@@ -761,6 +763,8 @@ def mark_shipment(
     operation_key = getattr(payload, "idempotency_key", None)
     if operation_key and operation_key in (order.ext_json or {}).get("shipment_operations", []):
         return api_response(msg="本次发货已处理，请刷新查看记录")
+    from models import InventoryTransaction
+    before_tx_id=db.scalar(select(func.max(InventoryTransaction.id)).where(InventoryTransaction.related_type=="sales_order",InventoryTransaction.related_id==order.id)) or 0
     if order.status != "pending_shipment":
         raise HTTPException(status_code=409, detail="当前客户订单不处于待发货状态")
     if order.finance_edit_pending:
@@ -913,6 +917,8 @@ def mark_shipment(
         category="success" if all_shipped else "info",
     )
     sync_sales_order_process_status(db, order, updated_by_id=current_user.id)
+    from services.sales_inventory_requests import record_shipment
+    record_shipment(db,order,queue,current_user,before_tx_id)
     db.commit()
     return api_response(msg="发货出库已完成", data={"order_id": order.id, "status": order.status, "all_shipped": all_shipped})
 

@@ -103,6 +103,14 @@ def test_placement_and_shipment_entry_points_retry_and_partial_ship(monkeypatch)
         queues.mark_shipment(queue.id, shipment, user, db)
         queues.mark_shipment(queue.id, shipment, user, db)
         assert item.shipped_quantity == 6 and item.placed_quantity == 2
+        from models import InventoryOperationRequest
+        completed=list(db.scalars(select(InventoryOperationRequest).where(
+            InventoryOperationRequest.source_type=='sales_dispatch',InventoryOperationRequest.status=='completed')))
+        assert len(completed)==1
+        assert [(b['batch_no'],D(b['quantity'])) for b in completed[0].handled_items_json if b.get('product_id')]==[('B1',5),('B2',1)]
+        assert sum(D(str(b['quantity'])) for b in completed[0].original_items_json)==8
+        pending=db.scalar(select(InventoryOperationRequest).where(InventoryOperationRequest.source_type=='sales_dispatch',InventoryOperationRequest.status=='pending'))
+        assert pending and sum(D(str(b['quantity'])) for b in pending.original_items_json)==2
         assert item.reserved_quantity == 2
         queues.release_placement(queue.id, user, db)
         assert item.placed_quantity == 0 and item.shipped_quantity == 6
@@ -125,6 +133,9 @@ def test_placement_and_shipment_entry_points_retry_and_partial_ship(monkeypatch)
         queues.mark_shipment(queue.id, final, user, db)
         queues.mark_shipment(queue.id, final, user, db)
         assert item.shipped_quantity == 8 and item.placed_quantity == 0
+        completed=list(db.scalars(select(InventoryOperationRequest).where(InventoryOperationRequest.source_type=='sales_dispatch',InventoryOperationRequest.status=='completed')))
+        assert len(completed)==2
+        assert sorted(sum(D(b['quantity']) for b in r.handled_items_json if b.get('product_id')) for r in completed)==[2,6]
         historical = SalesOrder(order_no="OLD", sales_user_id=1, operator_user_id=1, consignee="客户",
                                 consignee_phone="0", delivery_address="厂区", payment_type="cash",
                                 status="pending_shipment")

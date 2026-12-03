@@ -1,5 +1,6 @@
 <template>
-  <PageSection v-if="!approvals || rows.length" :title="approvals ? '生产待审批' : title">
+  <div>
+  <PageSection v-if="!embedded && (!approvals || rows.length)" :title="approvals ? '生产待审批' : title">
     <template #actions><slot name="actions" /></template>
     <form class="filters" @submit.prevent="load">
       <input v-model.trim="search" aria-label="查找任务或批号" placeholder="任务号、产品、工人或原料／成品批号" />
@@ -12,6 +13,7 @@
         <td>{{ r.expected }} {{ r.unit }}</td><td>{{ r.produced }} {{ r.unit }}</td><td>{{ label(r.status) }}<small>{{ printLabel(r.print_status) }}</small></td>
         <td><div class="task-actions"><button @click="open(r)">详情</button><button v-if="r.status==='factory_open' && r.rights?.worker" class="primary" @click="beginIssue(r)">申请领料</button><button @click="printTask(r)">打印任务单</button><button @click="queuePrint(r)">自动打印</button><button @click="openRuns(r)">日生产记录</button></div></td></tr></tbody></table>
     <p v-if="!rows.length">当前没有匹配的生产任务。</p>
+  </PageSection>
     <ElDialog v-model="visible" :title="task?.task_no + ' · ' + task?.product" width="min(1100px, 94vw)" destroy-on-close>
       <div v-if="d" class="work">
         <p>{{ task.workshop }} · {{ task.worker }} · {{ task.specification }} · {{ task.packaging }} · {{ d.warehouse }}</p>
@@ -19,13 +21,13 @@
         <div class="metrics"><span>期望产量 <b>{{ task.expected }} {{ task.unit }}</b></span><span>累计实收 <b>{{ task.produced }} {{ task.unit }}</b></span><span>{{ label(task.status) }}</span></div>
         <div class="task-actions"><button v-if="active && d.rights.worker" class="primary" @click="beginIssue(task)">申请领料</button><button @click="printTask(task)">打印任务单</button><button @click="openRuns(task)">日生产记录</button></div>
         <h3>领退料与用料核对</h3>
-        <table><thead><tr><th>原料</th><th>任务用量范围</th><th>累计净实领</th><th></th></tr></thead><tbody><tr v-for="m in d.materials" :key="m.id">
-          <td>{{ m.name }}</td><td>{{ m.limits.join(' ～ ') }} {{ m.unit }}</td><td>{{ m.net }} {{ m.unit }}</td>
+        <table><thead><tr><th>原料</th><th>任务用量范围</th><th>累计核定实发</th><th>累计净实领</th><th>累计实耗</th><th></th></tr></thead><tbody><tr v-for="m in d.materials" :key="m.id">
+          <td>{{ m.name }}</td><td>{{ m.limits.join(' ～ ') }} {{ m.unit }}</td><td>{{ m.issued }} {{ m.unit }}</td><td>{{ m.net }} {{ m.unit }}</td><td>{{ m.consumed }} {{ m.unit }}</td>
           <td><button v-if="active && d.rights.worker" @click="start('issue', m)">申请领料</button></td></tr></tbody></table>
-        <table v-if="d.tickets.length"><thead><tr><th>单号 / 类型</th><th>原料 / 批号</th><th>申请 / 实际</th><th>待耗或可退</th><th>状态 / 凭证</th><th>操作</th></tr></thead>
+        <table v-if="d.tickets.length"><thead><tr><th>单号 / 类型</th><th>原料 / 批号</th><th>申请量 / 库管核定实发或实退</th><th>待耗或可退</th><th>状态 / 凭证</th><th>操作</th></tr></thead>
           <tbody><tr v-for="t in d.tickets" :key="t.id"><td>#{{ t.id }} {{ label(t.kind) }}</td><td>{{ t.material }}<small>{{ t.batch }}</small></td>
-            <td>{{ t.requested }} / {{ t.actual }}</td><td>{{ t.available }}</td><td>{{ label(t.status) }} <a v-if="t.attachment_id" :href="fileUrl(t.attachment_id)" target="_blank">单据</a><small>{{ t.note }}</small></td>
-            <td><button v-if="t.status==='pending' && d.rights.raw" @click="start('post',t)">核对{{ t.kind==='issue'?'出库':'退库' }}</button>
+            <td>{{ t.requested }} / {{ t.actual }}<small v-if="t.confirmed_by">库管核定人 {{ t.confirmed_by }}</small></td><td>{{ t.available }}</td><td>{{ label(t.status) }} <a v-if="t.attachment_id" :href="fileUrl(t.attachment_id)" target="_blank">单据</a><small>{{ t.note }}</small></td>
+            <td><button v-if="t.status==='pending' && d.rights.raw" @click="start('post',t)">{{ t.kind==='issue'?'核定并出库':'核定并退库' }}</button>
             <button v-if="t.applicant===auth.user?.id && ['pending','review'].includes(t.status)" @click="withdraw(t)">撤回</button>
             <template v-if="t.status==='review' && d.rights.supervisor"><button @click="review(t,true)">通过</button><button @click="review(t,false)">驳回</button></template>
             <button v-if="active && d.rights.worker && Number(t.available)>0" @click="start('return',t)">申请退料</button></td></tr></tbody></table>
@@ -59,11 +61,12 @@
         </section>
       </div>
     </ElDialog>
-    <ElDialog v-model="editing" :title="label(action)" width="min(560px, 92vw)" append-to-body destroy-on-close>
+    <ElDialog v-model="editing" :title="action==='post' ? (target.kind==='issue' ? '库管核定数量并出库' : '库管核定退料并入库') : label(action)" width="min(560px, 92vw)" append-to-body destroy-on-close>
       <form v-if="action!=='trace'" class="entry" @submit.prevent="submit">
         <strong>{{ target.material || target.name || target.batch || task.product }}</strong>
         <label v-if="action==='issue'">选择原料<select v-model.number="f.material_id" required><option v-for="m in d.materials" :key="m.id" :value="m.id">{{ m.name }} · {{ m.unit }} · 累计净实领 {{ m.net }}</option></select></label>
-        <label v-if="['rework','receipt','issue','return','post','move'].includes(action)">本次数量 {{ ['receipt','move','rework'].includes(action)?task.unit:'' }}
+        <p v-if="action==='post'" class="posting-notice">申请数量 <strong>{{ target.requested }} {{ postingUnit }}</strong>。请核定本次实际{{ target.kind==='issue'?'发料':'退料' }}数量，确认后系统才按核定量{{ target.kind==='issue'?'扣减':'增加' }}原料库存；数量不同需说明原因。</p>
+        <label v-if="['rework','receipt','issue','return','post','move'].includes(action)">{{ action==='post' ? (target.kind==='issue'?'库管核定实发数量':'库管核定实退数量') : '本次数量' }} {{ action==='post'?postingUnit:'' }} {{ ['receipt','move','rework'].includes(action)?task.unit:'' }}
           <input v-model="f.quantity" type="number" step="0.0001" :min="action==='move'?0:0.0001" required /></label>
         <template v-if="['receipt','rework'].includes(action)"><label>再次独立填写实收数量<input v-model="f.confirmation" type="number" step="0.0001" required /></label>
           <label v-if="action==='receipt' && !weightPerUnit(task.unit)">每库存单位净重（公斤）<input v-model="f.kg_per_unit" type="number" min=".0001" step=".0001" required /></label>
@@ -80,7 +83,7 @@
         <label v-if="action==='dispose'">处置方式<select v-model="f.decision"><option value="reinspect">申请复检</option><option value="rework">安排返工</option><option value="scrap">确认报废</option></select></label>
         <label v-if="action==='close' && task.status==='factory_review'">审核结果<select v-model="f.approve"><option :value="true">同意结案</option><option :value="false">退回核对</option></select></label>
         <label v-if="['issue','return','dispose','close','post'].includes(action)">说明<textarea v-model.trim="f.note" :required="action==='dispose' || (action==='post' && Number(f.quantity)!==Number(target.requested))" :placeholder="action==='close'?'请先退回余料。剩余差额按损耗登记，请说明原因。':action==='post'?'实发或实退数量有差异时，请填写原因。':'填写原因或生产说明'" /></label>
-        <button class="primary" :disabled="busy">{{ busy?'提交中…':'确认提交' }}</button>
+        <button class="primary" :disabled="busy">{{ busy?'提交中…':action==='post'?(target.kind==='issue'?'批准核定数量并实际出库':'确认核定数量并退库'):'确认提交' }}</button>
       </form>
       <div v-else><h3>{{ target.batch }}</h3><p>待检位置 {{ target.staging }} → 最近确认库位 {{ target.location }}</p>
         <p v-if="target.status==='stored'">当前在库 {{ target.stock.map(b=>b.warehouse+' '+b.quantity+' '+task.unit).join('，') || '0' }}</p>
@@ -89,7 +92,7 @@
         <p v-for="m in target.movements" :key="m.document+m.quantity">{{ m.document }} · {{ m.customer || '仓库作业' }} · {{ m.quantity }} {{ task.unit }}</p>
         <a v-for="doc in reports" :key="doc.id" :href="fileUrl(doc.id)" target="_blank">{{ doc.original_name }} </a></div>
     </ElDialog>
-  </PageSection>
+  </div>
 </template>
 <script setup>
 import { ref, computed, onMounted } from 'vue'
@@ -104,11 +107,12 @@ import PageSection from './PageSection.vue'
 import { weightPerUnit } from '../utils/productionUnits'
 const rows=ref([]), search=ref(''), closed=ref(false), task=ref(null), d=ref(null), visible=ref(false)
 const editing=ref(false), action=ref(''), target=ref({}), f=ref({}), file=ref(null), busy=ref(false), reports=ref([])
-const props=defineProps({approvals:Boolean,title:{type:String,default:'生产任务'}})
+const props=defineProps({approvals:Boolean,embedded:Boolean,title:{type:String,default:'生产任务'}})
 const emit=defineEmits(['changed'])
 const runsVisible=ref(false)
 const auth=useAuthStore()
 const base='/api/production/factory'
+const postingUnit=computed(()=>d.value?.materials.find(m=>m.id===target.value.material_id)?.unit || '')
 const active=computed(()=>task.value?.status==='factory_open')
 const available=computed(()=>d.value?.tickets.filter(t=>Number(t.available)>0) || [])
 const lotCount=computed(()=>{
@@ -121,7 +125,7 @@ const lotCount=computed(()=>{
   return count<=1000 ? count : 0
 })
 function setUsage(n,id,value){(f.value.usage[n]??={})[id]=value}
-const names={factory_open:'生产中',factory_review:'结案待审批',completed:'已结案',issue:'申请领料',return:'申请退料',withdrawn:'已撤回',review:'待主管审批',pending:'待库管核对',posted:'已记账',rejected:'已驳回',rework:'返工实收',reworking:'待返工实收',reworked:'已返工转批',testing:'待检',putaway:'合格待上架',isolate:'待隔离',isolated:'已隔离',stored:'已正式入库',scrapped:'已报废',receipt:'待检实收',post:'实际出入库',move:'确认移库',dispose:'不合格处置',close:'结案核对',trace:'批号追溯'}
+const names={factory_open:'生产中',factory_review:'结案待审批',completed:'已结案',issue:'申请领料',return:'申请退料',withdrawn:'已撤回',review:'待主管审批',pending:'待库管核定',posted:'已核定完成',rejected:'已驳回',rework:'返工实收',reworking:'待返工实收',reworked:'已返工转批',testing:'待检',putaway:'合格待上架',isolate:'待隔离',isolated:'已隔离',stored:'已正式入库',scrapped:'已报废',receipt:'待检实收',post:'实际出入库',move:'确认移库',dispose:'不合格处置',close:'结案核对',trace:'批号追溯'}
 const label=k=>names[k]||k
 const fileUrl=id=>'/api/files/'+id
 async function load(){rows.value=await get(base+'?approvals='+props.approvals+'&closed='+closed.value+'&search='+encodeURIComponent(search.value),{force:true})}
@@ -153,7 +157,7 @@ async function printTask(row){
     await load()
   }catch(e){if(e?.message)ElMessage.error(e.message)}
 }
-async function refresh(){await load(); const r=rows.value.find(r=>r.id===task.value.id); if(r) await open(r); else visible.value=false}
+async function refresh(){if(props.embedded){const data=await get(base+'/'+task.value.id,{force:true});d.value=data;task.value=data.task;return}await load(); const r=rows.value.find(r=>r.id===task.value.id); if(r) await open(r); else visible.value=false}
 async function start(kind,row={}){
   action.value=kind; target.value=row; file.value=null; reports.value=[]
   f.value={quantity:kind==='post'?row.requested:kind==='move'?(Number(row.quantity)-Number(row.sample)).toFixed(4):null,usage:{},byLot:true,decision:'reinspect',approve:true,note:'',material_id:kind==='issue'?row.id:null,location:['receipt','rework'].includes(kind)?'待检区':''}
@@ -207,11 +211,22 @@ async function submit(){
     editing.value=false;ElMessage.success('已登记');await refresh()
   }catch(e){ElMessage.error(e.message)}finally{busy.value=false}
 }
-onMounted(load)
+onMounted(()=>{if(!props.embedded)load()})
 async function focus(id){const row=rows.value.find(r=>r.id===id); if(row) await open(row); return Boolean(row)}
-defineExpose({load,focus})
+async function openOperation(row,execute=false){
+  d.value=await get(base+'/'+row.factory_task_id,{force:true})
+  task.value=d.value.task; visible.value=true
+  if(!execute)return
+  if(row.source_type==='factory_ticket')await start('post',d.value.tickets.find(t=>t.id===row.source_id))
+  else if(row.source_type==='factory_receipt_ready')await start('receipt')
+  else if(row.source_type==='factory_rework')await start('rework',d.value.lots.find(l=>l.id===row.source_id))
+  else if(row.source_type==='factory_lot')await start('move',d.value.lots.find(l=>l.id===row.source_id))
+  f.value.inventory_request_id=row.id
+}
+defineExpose({load,focus,openOperation})
 </script>
 <style scoped>
+.posting-notice{background:#edf6ff;padding:12px;border-radius:6px;line-height:1.7;margin:0}
 .task-actions{display:flex;gap:6px;flex-wrap:wrap}.daily-run{border:1px solid #dae1e7;padding:14px;margin:14px 0;border-radius:8px}
 .filters,.metrics{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:12px 0}.filters input{min-width:250px}
 table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;border-bottom:1px solid #dae1e7;padding:10px 8px}th,.metrics{background:#f1f5f7}small{display:block;color:#586977}button,input,select,textarea{font:inherit;border:1px solid #bac8d4;border-radius:5px;padding:6px 9px;background:white}button{cursor:pointer;color:#175882}.link{border:none;padding:0}.primary{background:#155b7a;color:white}.entry,.entry label{display:grid;gap:8px}.entry{gap:16px}.metrics{padding:12px}.work{overflow:auto}.work h3{margin:20px 0 8px}a{color:#145c85}

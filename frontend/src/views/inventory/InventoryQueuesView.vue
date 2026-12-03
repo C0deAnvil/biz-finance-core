@@ -1,5 +1,6 @@
 <template>
   <div class="queue-page">
+    <template v-if="!embedded">
     <el-row :gutter="16">
       <el-col :span="12">
         <PageSection title="待置货列表" description="销售订单待确认时显示，便于库存提前置货。">
@@ -254,6 +255,7 @@
       />
     </PageSection>
 
+    </template>
     <el-dialog v-model="shipmentDialogVisible" title="客户订单发货出库" width="920px">
       <el-form v-if="activeShipment" :model="shipmentForm" label-width="100px">
         <el-row :gutter="16" class="shipment-head">
@@ -641,6 +643,8 @@ import PhotoAttachments from '../../components/PhotoAttachments.vue'
 import { useLocalPagination } from '../../composables/useLocalPagination'
 import { formatDateTime, formatNumber, statusLabel, statusType } from '../../utils/format'
 
+const props=defineProps({embedded:Boolean})
+const emit=defineEmits(['changed'])
 const route = useRoute()
 const queues = reactive({ placement: [], shipment: [], history: [], salesOrders: [] })
 function placementPrintStatus(row) {
@@ -790,6 +794,7 @@ function historyStatusTime(row) {
 }
 
 async function load() {
+  if(props.embedded){emit('changed');return}
   const query = new URLSearchParams({
     placement_page: String(placementPagination.page),
     placement_page_size: String(placementPagination.pageSize),
@@ -1348,11 +1353,15 @@ function financeEditConfirmText(row) {
   return row.finance_edit_confirm_state?.pending ? '待当前账号确认' : '当前账号已确认，等待其他相关人员确认'
 }
 
-onMounted(load)
+onMounted(()=>{if(!props.embedded)load()})
 
 watch(() => [route.query.focusId, route.query.focusType], () => {
   applyFocus()
 })
+async function openUnifiedShipment(row){
+  await openShipmentDialog({queue_id:row.source_id,order_id:row.sales_order_id,order_no:row.source_no})
+}
+defineExpose({openUnifiedShipment})
 </script>
 
 <style scoped>

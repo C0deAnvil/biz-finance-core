@@ -56,7 +56,7 @@ from services.warehouse_lookup import get_finished_warehouse
 from services.document_status import sync_sales_order_process_status
 
 from api.routers.inventory._common import _transfer_status_label
-from services.stock_transfer_workflow import create_transfer_operation, repair_pending_transfer_jobs
+from services.stock_transfer_workflow import batch_lines, create_transfer_operation, repair_pending_transfer_jobs
 
 
 
@@ -179,6 +179,7 @@ def list_stock_transfers(
                 "item_code": (row.product.product_code if row.product else None) or (row.material.material_code if row.material else None) or (f"BZ-{row.packaging_config_id}" if row.packaging_config_id else None),
                 "item_name": (row.product.name if row.product else None) or (row.material.name if row.material else None) or (row.packaging_config.packaging_name if row.packaging_config else None),
                 "quantity": float(row.quantity),
+                "batches": batch_lines(db,row.id),
                 "requires_quality": row.requires_quality,
                 "carrier_name": row.carrier_name,
                 "carrier_phone": row.carrier_phone,

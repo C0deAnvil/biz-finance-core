@@ -28,6 +28,7 @@ class InventoryOperationItemInput(BaseModel):
     material_id: int | None = None
     packaging_config_id: int | None = None
     batch_no: str | None = None
+    location: str | None = Field(None,max_length=120)
     quantity: Decimal = Field(..., gt=0)
     unit_cost: Money = Field(default=0, ge=0)
 
